@@ -1,0 +1,8 @@
+numpy
+pillow
+sounddevice
+openwakeword
+faster-whisper
+sherpa-onnx
+scikit-learn
+piper-tts

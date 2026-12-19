@@ -1,0 +1,542 @@
+"""Hey Jarvis: wake word + Iron Man style screen in front of the Claude desktop app.
+
+Say "Hey Jarvis" -> the screen appears -> the script presses "Talk to Claude".
+The conversation, the voice and the work all happen in the Claude chat that is open.
+Approvals are never pressed here: Claude is brought forward so you can decide.
+"""
+import glob, json, logging, math, os, queue, re, socket, subprocess, sys, threading, time
+import tkinter as tk
+import numpy as np
+import voice_filter as vf
+import speaker as sp
+import instant
+import hud
+import offline
+import jot
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+WAKE_THRESHOLD = 0.3      # raise to 0.5 if it wakes by mistake, lower to 0.2 if it misses you
+SHRINK_AFTER = 4          # seconds before the big screen moves into the corner during a call
+QUIET_HANGUP = 180        # seconds of silence before the call is ended for you
+SPEECH_LEVEL = 500        # microphone level that counts as sound
+OFFLINE_MODE = True        # no internet: Jarvis talks on its own (local model + offline voice)
+OFFLINE_QUIET = 60         # offline chat ends after this many seconds of silence
+MINIMIZE_ON_WAKE = True    # after "Hey Jarvis" connects, Claude's window goes to the taskbar (the call keeps running)
+CHAT_FIRST = True        # "Hey Jarvis" opens a fresh chat in Claude mode; say "Jarvis, switch to Code" to move.
+                          # False: the call starts in whatever chat or session is on screen, as before.
+RATE, CHUNK = 16000, 1280
+KEY, CYAN, DIM, GOLD, RED = "#010203", "#38e1ff", "#0e5c73", "#ffb43a", "#ff5548"
+
+logging.basicConfig(filename=os.path.join(HERE, "jarvis.log"), level=logging.INFO,
+                    format="%(asctime)s %(message)s")
+
+
+class Bridge:
+    """Talks to claude_bridge.ps1, which finds the buttons in the Claude window."""
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.p = subprocess.Popen(
+            ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
+             os.path.join(HERE, "claude_bridge.ps1")],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            text=True, creationflags=subprocess.CREATE_NO_WINDOW)
+
+    def ask(self, cmd):
+        with self.lock:
+            try:
+                self.p.stdin.write(cmd + "\n"); self.p.stdin.flush()
+                return json.loads(self.p.stdout.readline())
+            except (OSError, ValueError) as e:
+                return {"ok": False, "error": f"Bridge stopped: {e}"}
+
+
+def load_wake():
+    import openwakeword
+    from openwakeword.model import Model
+    root = os.path.dirname(openwakeword.__file__)
+    path = glob.glob(os.path.join(root, "**", "hey_jarvis*.onnx"), recursive=True)[0]
+    return Model(wakeword_models=[path], inference_framework="onnx")
+
+
+class Jarvis:
+    def __init__(self, dry=False):
+        self.dry = dry
+        self.state, self.note = "loading", ""
+        self.level, self.last_sound = 0.0, time.time()
+        self.stop_call = threading.Event()
+        self.wake = threading.Event()
+        self.reopen = threading.Event()
+        self.switch, self.switch_to, self.mode = threading.Event(), None, None
+        self.bridge = Bridge()
+        self.root = r = tk.Tk()
+        r.overrideredirect(True); r.attributes("-topmost", True)
+        r.configure(bg=KEY); r.attributes("-transparentcolor", KEY)
+        self.c = tk.Canvas(r, bg=KEY, highlightthickness=0); self.c.pack(fill="both", expand=True)
+        self.c.bind("<Button-1>", self.click)
+        self.c.bind("<Button-3>", lambda e: self.quit())
+        self.size = None
+        threading.Thread(target=self.listen, daemon=True).start()
+        threading.Thread(target=self.control, daemon=True).start()
+        self.draw()
+
+    # ---- background work
+    def listen(self):
+        """Keeps the microphone open for good: reopens it after each call and if sound stops."""
+        try:
+            import sounddevice as sd
+            model = load_wake()
+        except Exception as e:
+            logging.exception("setup"); self.state, self.note = "error", str(e)[:60]; return
+        self.ears, self.owner, self.phrases = None, None, queue.Queue(maxsize=3)
+        self.offq, self.voice, self.brain = queue.Queue(maxsize=4), None, None
+        threading.Thread(target=self.check_phrases, daemon=True).start()
+        threading.Thread(target=self.reminder_clock, daemon=True).start()
+        first = True
+        while True:
+            try:
+                if not first:                 # forget the old connection and look for devices again
+                    sd._terminate(); sd._initialize()
+                self.reopen.clear()
+                why = self.hear(sd, model)
+                logging.info("microphone reopening: %s", why)
+            except Exception as e:
+                logging.info("microphone problem, retrying: %s", e); time.sleep(2)
+            first = False
+
+    def hear(self, sd, model):
+        q = queue.Queue(); model.reset()
+        cut, recent = sp.Segmenter(), []
+        opened = report = last_real = time.time(); near = 0.0
+        blocks, loud, best = 0, 0.0, 0.0
+        with sd.InputStream(samplerate=RATE, channels=1, dtype="int16", blocksize=CHUNK,
+                            callback=lambda d, *_: q.put(d[:, 0].copy())):
+            if self.state == "loading":
+                self.state = "idle"
+            logging.info("listening")
+            while True:
+                if self.reopen.is_set():
+                    return "call ended"
+                try:
+                    x = q.get(timeout=2)
+                except queue.Empty:
+                    return "no sound arriving"
+                now = time.time()
+                if x.any():
+                    last_real = now
+                elif now - last_real > 4:
+                    return "only silence arriving"
+                rms = float(np.sqrt(np.mean(x.astype(np.float32) ** 2)))
+                self.level += (min(rms / 4000, 1) - self.level) * 0.4
+                if rms > SPEECH_LEVEL:
+                    self.last_sound = now
+                score = float(max(model.predict(x).values()))
+                recent = (recent + [x])[-20:]            # last 1.6 s, for the voice check
+                phrase = cut.add(x)
+                # Idle: listen for "Jarvis" in any phrase. On a call: listen for "switch to Code / Chat".
+                if phrase is not None and self.state == "offline" and not (self.voice and self.voice.busy()):
+                    try:
+                        self.offq.put_nowait(phrase)
+                    except queue.Full:
+                        pass
+                if phrase is not None and (self.state == "idle" or (self.state == "live" and CHAT_FIRST)) \
+                        and self.ears and self.owner:
+                    try:
+                        self.phrases.put_nowait((phrase, False))
+                    except queue.Full:
+                        pass
+                if self.owner and self.ears:
+                    # Voice checks take a moment, so they run in check_phrases and never hold up listening.
+                    if score >= WAKE_THRESHOLD and self.state in ("idle", "live") and now - near > 1.5:
+                        near = now
+                        try:
+                            self.phrases.put_nowait((np.concatenate(recent), True))
+                        except queue.Full:
+                            pass
+                    score = 0.0
+                blocks, loud, best = blocks + 1, max(loud, rms), max(best, score)
+                # Levels only, never audio: every 5 s for the first minute, then every 5 min.
+                if now - report > (5 if now - opened < 60 else 300):
+                    logging.info("mic: %d blocks in %.0f s, loudest %.0f, best score %.2f, waiting %d (%s)",
+                                 blocks, now - report, loud, best, q.qsize(), self.state)
+                    report, blocks, loud, best = now, 0, 0.0, 0.0
+                if score >= WAKE_THRESHOLD and self.state in ("idle", "live") and self.is_owner(model, score):
+                    # Also accepted while "live": the call may just have been closed.
+                    logging.info("wake word, score %.2f (%s)", score, self.state)
+                    self.last_sound = now; model.reset(); self.wake.set()
+                elif score >= 0.15 and now - near > 2:
+                    near = now; logging.info("near miss, score %.2f (%s)", score, self.state)
+
+    def busy(self):
+        return os.path.exists(vf.BUSY) and time.time() - os.path.getmtime(vf.BUSY) < 900
+
+    def check_phrases(self):
+        """Wakes for "Jarvis" inside any phrase, if the voice matches. Other voices are dropped unread."""
+        stamp = None
+        while True:
+            try:
+                new = os.path.getmtime(sp.FILE) if os.path.exists(sp.FILE) else None
+                if new != stamp:
+                    self.owner = sp.Owner() if new else None; stamp = new
+                    if new and not self.ears:
+                        self.ears = sp.Ears()
+                    logging.info("any-phrase wake %s", "on" if new else "off")
+                try:
+                    a, hey = self.phrases.get(timeout=2)
+                except queue.Empty:
+                    continue
+                ready = ("idle", "live") if hey else ("idle",)   # "hey" also counts just after a call closes
+                if not hey and self.state == "live" and CHAT_FIRST and not self.busy():
+                    # On a call: only the owner's voice can move it between Chat and Code.
+                    v = self.owner.score(self.ears.embed(a))
+                    if v < self.owner.limit:
+                        logging.info("call phrase: voice %.2f too low (needs %.2f), mode %s", v, self.owner.limit, self.mode)
+                    else:
+                        text = self.ears.words(a, "Jarvis Claude Code chat Gmail Photoshop GitHub CapCut Chrome Resolve")
+                        jot.log("online", "Karthik", text)
+                        j = jot.parse(text)
+                        if j:
+                            threading.Thread(target=lambda j=j: self.speak(jot.run(*j), "jot %s" % j[0]), daemon=True).start()
+                            continue
+                        cmd = None if re.search(r"\b(code|chat)\b", text, re.I) else instant.parse(text)
+                        if cmd:                  # "open Photoshop": done here at once, no wait for Claude
+                            threading.Thread(target=lambda c=cmd: logging.info("instant %s %s: %s", c[0], c[1], instant.run(*c)),
+                                             daemon=True).start()
+                            continue
+                        want = self.ears.switch_for(text, self.mode)
+                        logging.info("call phrase: voice %.2f ok, switch asked: %s, mode %s", v, want, self.mode)
+                        if want and want != self.mode and self.state == "live":
+                            logging.info("asked to switch to %s", want)
+                            self.switch_to = want; self.switch.set()
+                    continue
+                if self.state not in ready or self.busy():
+                    continue
+                t = time.time(); p = self.owner.score(self.ears.embed(a))
+                if p < self.owner.limit:
+                    continue
+                yes = hey or self.ears.says_jarvis(a)
+                logging.info("phrase check: voice %.2f (needs %.2f), name heard %s, %.1f s", p, self.owner.limit, yes, time.time() - t)
+                if yes and self.state in ready:
+                    self.last_sound = time.time(); self.wake.set()
+            except Exception:
+                logging.exception("phrase check"); time.sleep(5)
+
+    def is_owner(self, model, score):
+        """True if no voice was taught, or if this sounds like the taught voice."""
+        if self.busy():
+            return False                     # the voice setup window is recording
+        try:
+            stamp = os.path.getmtime(vf.FILE)
+        except OSError:
+            return True
+        if stamp != getattr(self, "stamp", None):
+            self.filter, self.stamp = vf.Filter(), stamp
+        p = self.filter.score(vf.features(model)); ok = p >= self.filter.limit
+        logging.info("voice match %.2f (needs %.2f), wake score %.2f", p, self.filter.limit, score)
+        return ok
+
+    def control(self):
+        if not self.dry and self.bridge.ask("status").get("call"):
+            self.wake.set()                  # started during a call: show the screen for it
+        while True:
+            self.wake.wait(); self.wake.clear(); self.stop_call.clear()
+            self.state, self.note = "connecting", ""
+            if OFFLINE_MODE and not self.dry and not offline.online():
+                self.offline_chat(); continue
+            if CHAT_FIRST:
+                r = self.bridge.ask("drychat" if self.dry else "wake")
+                if r.get("ok") and r.get("mode") and not self.dry:
+                    self.mode = r["mode"]
+                elif not r.get("ok"):            # no mode switch found: fall back to the chat on screen
+                    logging.info("chat first failed: %s", r)
+                    r = self.bridge.ask("dry" if self.dry else "start"); self.mode = self.bridge.ask("mode").get("mode")
+            else:
+                r = self.bridge.ask("dry" if self.dry else "start")
+            logging.info("start %s", r)
+            if r.get("ok") and not r.get("already") and not self.dry and MINIMIZE_ON_WAKE:   # a call already running: leave Claude as it is
+                time.sleep(1.5)                  # let the call connect, then tuck Claude away; approvals still pop it up
+                logging.info("minimize %s", self.bridge.ask("minimize"))
+            if not r.get("ok"):
+                self.fail(r.get("error", "Could not reach Claude")); continue
+            if self.dry:
+                self.state = "live"; self.stop_call.wait(4); self.state = "idle"; continue
+            began, connected, asked, misses = time.time(), False, False, 0
+            self.switch.clear()
+            while True:
+                if self.stop_call.wait(1.2) or time.time() - self.last_sound > QUIET_HANGUP:
+                    self.bridge.ask("end"); logging.info("call ended"); self.state = "idle"; self.reopen.set(); break
+                if self.switch.is_set():
+                    self.switch.clear(); self.state = "connecting"
+                    r = self.bridge.ask(self.switch_to); logging.info("switch %s", r)
+                    if r.get("ok"):
+                        self.mode = r.get("mode", self.switch_to)
+                        began, connected, misses, self.last_sound = time.time(), False, 0, time.time()
+                        continue
+                    self.fail(r.get("error", "Could not switch")); self.state = "live"; continue
+                s = self.bridge.ask("status")
+                if s.get("call"):
+                    connected, misses = True, 0
+                    self.wake.clear()        # already talking, nothing to wake
+                    if s.get("approval"):
+                        self.state, self.last_sound = "approval", time.time()
+                        if not asked:
+                            asked = True; self.bridge.ask("show"); logging.info("approval shown")
+                    else:
+                        self.state, asked = "live", False
+                elif connected:
+                    misses += 1
+                    if misses >= 2 or self.wake.is_set():   # a wake word here starts a new call at once
+                        logging.info("call closed in Claude"); self.state = "idle"; self.reopen.set(); break
+                elif time.time() - began > (6 if CHAT_FIRST and self.mode == "chat" else 20):
+                    if CHAT_FIRST and self.mode == "chat":
+                        # Chat mode may name its call buttons differently, so the call can be running unseen.
+                        # Keep listening for "switch to Code" instead of giving up; note the names once to learn them.
+                        if self.state != "live":
+                            b = self.bridge.ask("buttons")
+                            logging.info("chat call not seen, voice controls: %s | buttons: %s", b.get("voice"), b.get("names"))
+                        self.state = "live"; continue
+                    self.bridge.ask("show"); self.fail("Call did not start. Check Claude."); break
+
+    def speak(self, text, why=""):
+        """Says something in Jarvis's own (offline) voice, online or not."""
+        logging.info("%s: speaking %d words", why or "speak", len(text.split()))
+        if not text:
+            return
+        muted = False
+        try:
+            if self.voice is None:
+                self.voice = offline.Voice()
+            if self.state in ("live", "approval") and not self.dry:
+                muted = bool(self.bridge.ask("micoff").get("changed"))
+            self.voice.say(text)
+            jot.log("online" if self.state in ("live", "approval") else "offline", "Jarvis", text)
+            time.sleep(0.3)
+            for _ in range(300):
+                if not self.voice.busy():
+                    break
+                time.sleep(0.1)
+        except Exception:
+            logging.exception("speak")
+        finally:
+            if muted:
+                logging.info("claude mic back on %s", self.bridge.ask("micon"))
+
+    def reminder_clock(self):
+        """Every few seconds: says any reminder whose time has come."""
+        while True:
+            time.sleep(5)
+            try:
+                for r in jot.due():
+                    logging.info("reminder due")
+                    shown = self.state == "idle"
+                    if shown:                    # pop the big orb up in the middle with the reminder on it
+                        self.state = "reminder"
+                    self.note = r["text"][:60]   # on a call: the reminder is written on the corner orb
+                    self.speak(f"Hey Karthik, reminder. {r['text']}.", "reminder")
+                    time.sleep(9)
+                    if self.state == "reminder":
+                        self.state = "idle"
+                    if self.note == r["text"][:60]:
+                        self.note = ""
+            except Exception:
+                logging.exception("reminder clock"); time.sleep(30)
+
+    def offline_chat(self):
+        """No internet: listen, think with the local model, answer with the offline voice."""
+        self.state, self.note = "offline", ""; logging.info("offline mode")
+        try:
+            if self.ears is None:
+                self.ears = sp.Ears()
+            if self.voice is None:
+                self.voice = offline.Voice()
+            if self.brain is None:
+                self.brain = offline.Brain()
+            ready = offline.start_ollama()
+        except Exception:
+            logging.exception("offline start"); self.fail("Offline mode could not start"); return
+        if not ready:
+            self.voice.say("No internet right now, and my offline brain won't start. Sorry about that.")
+            time.sleep(5); self.state = "idle"; return
+        threading.Thread(target=self.brain.warm, daemon=True).start()
+        self.voice.say("Hey Karthik. No internet right now, so it's just me, running offline. What's up?")
+        while not self.offq.empty():
+            self.offq.get_nowait()
+        self.last_sound = time.time(); back = False
+        while not self.stop_call.is_set():
+            if time.time() - self.last_sound > OFFLINE_QUIET and not self.voice.busy():
+                logging.info("offline chat ended: quiet"); break
+            try:
+                a = self.offq.get(timeout=0.5)
+            except queue.Empty:
+                continue
+            try:
+                if self.owner and self.owner.score(self.ears.embed(a)) < self.owner.limit:
+                    continue                      # not Karthik's voice
+                text = self.ears.words(a, "Jarvis Karthik Claude Photoshop Gmail").strip()
+                if len(re.sub(r"\W", "", text)) < 2:
+                    continue
+                self.last_sound = time.time(); logging.info("offline: heard %d words", len(text.split()))
+                jot.log("offline", "Karthik", text)
+                if offline.ONLINE.search(text):
+                    if offline.go_online():
+                        logging.info("offline: back online, starting Claude")
+                        self.voice.say("Back online. Connecting you to Claude now."); back = True; break
+                    self.voice.say("I tried, but there's still no internet. I'll stay offline for now."); continue
+                if offline.BYE.search(text):
+                    self.voice.say("Alright, talk to you later."); break
+                j = jot.parse(text)
+                if j:
+                    said = jot.run(*j); logging.info("offline: jot %s", j[0]); jot.log("offline", "Jarvis", said)
+                    if said:
+                        self.voice.say(said)
+                    self.last_sound = time.time(); continue
+                quick = offline.local_answer(text)
+                cmd = None if quick else instant.parse(text)
+                if quick:
+                    self.voice.say(quick)
+                elif cmd and (lambda r: not r.startswith("no ") and " 0 window" not in r and (self.voice.say(instant.say_for(cmd, r)) or True))(str(instant.run(*cmd))):
+                    logging.info("offline: did %s %s", cmd[0], cmd[1])
+                else:
+                    t = time.time(); full = self.brain.reply(text, self.voice.say); jot.log("offline", "Jarvis", full)
+                    logging.info("offline: answered in %.1f s", time.time() - t)
+                self.last_sound = time.time()
+            except Exception:
+                logging.exception("offline turn"); self.voice.say("Sorry, my offline brain tripped up. Say that again?")
+        for _ in range(100):
+            if not self.voice.busy():
+                break
+            time.sleep(0.1)
+        self.voice.hush(); self.state = "idle"; logging.info("offline mode off")
+        if back:
+            self.last_sound = time.time(); self.wake.set()     # straight into the normal Claude call
+
+    def fail(self, text):
+        logging.info("problem: %s", text); self.state, self.note = "error", text
+        time.sleep(5); self.state, self.note = "idle", ""
+
+    # ---- screen
+    def click(self, _):
+        if self.state == "idle":
+            self.last_sound = time.time(); self.wake.set()
+        elif self.state == "reminder":
+            self.state, self.note = "idle", ""
+        elif self.state in ("live", "approval", "connecting", "offline"):
+            self.stop_call.set()
+
+    def quit(self):
+        if self.state in ("live", "approval", "connecting") and not self.dry:
+            self.bridge.ask("end")
+        self.bridge.p.kill(); self.root.destroy()
+
+    def place(self, size, where):
+        if self.size == (size, where):
+            return
+        self.size = (size, where)
+        w, h = self.root.winfo_screenwidth(), self.root.winfo_screenheight()
+        x, y = ((w - size) // 2, (h - size) // 2) if where == "centre" else \
+               ((w - size - 24, 24) if where == "top" else (w - size - 16, h - size - 64))
+        self.root.geometry(f"{size}x{size}+{x}+{y}"); self.pos = (x, y)
+
+    def draw(self):
+        """The orb: rendered with real glow and transparency (hud.py). Falls back to the old rings if that fails."""
+        if getattr(self, "orb", None) is None and not getattr(self, "orb_failed", False):
+            try:
+                self.orb, self.layer = hud.Orb(), hud.Layered(self.root)
+            except Exception:
+                logging.exception("orb screen unavailable, using the classic one"); self.orb_failed = True
+        if getattr(self, "orb", None) is None:
+            return self.draw_classic()
+        t, st = time.time(), self.state
+        if st in ("idle", "loading"):
+            size, where = 64, "corner"
+        else:
+            if st not in ("live", "approval", "offline"):
+                self.live_since = None
+            elif getattr(self, "live_since", None) is None:
+                self.live_since = t
+            small = st in ("live", "offline") and t - self.live_since > SHRINK_AFTER
+            size = 300 if st == "approval" else 200 if small else 560
+            where = "top" if st == "approval" else "corner" if small else "centre"
+        self.place(size, where)
+        title = {"reminder": "REMINDER", "offline": "OFFLINE", "connecting": "CONNECTING", "live": "J.A.R.V.I.S", "approval": "APPROVAL NEEDED", "error": "PROBLEM"}.get(st, "")
+        sub = {"offline": "local brain", "live": ("click to end" if size > 300 else ""), "approval": "check Claude",
+               "connecting": (self.mode or "").upper()}.get(st, "")
+        try:
+            v = getattr(self, "voice", None); lvl = max(self.level, v.level if v else 0.0)
+            frame = self.orb.frame(size, st, min(1.0, lvl * 1.4), t, title, sub, self.note)
+            x, y = self.pos
+            ok, err = self.layer.show(frame, x, y)
+            if (ok, size) != getattr(self, "last_show", None):
+                self.last_show = (ok, size)
+                logging.info("orb frame %dpx at %d,%d: %s", size, x, y, "shown" if ok else f"refused (error {err})")
+        except Exception:
+            logging.exception("orb frame failed, using the classic screen"); self.orb = None; self.orb_failed = True
+            return self.draw_classic()
+        self.root.after(30 if size > 120 else 50, self.draw)
+
+    def draw_classic(self):
+        c, t, st = self.c, time.time(), self.state
+        c.delete("all")
+        if st in ("idle", "loading"):
+            # Small ring: shows that the microphone is listening for the wake word.
+            self.place(56, "corner")
+            col = CYAN if st == "idle" else GOLD
+            p = 2 * math.sin(t * 2)
+            c.create_oval(8 - p, 8 - p, 48 + p, 48 + p, outline=DIM, width=3, fill="#04141b")
+            c.create_arc(12, 12, 44, 44, start=t * 60 % 360, extent=110, style="arc", outline=col, width=2)
+            c.create_oval(24, 24, 32, 32, fill=col, outline="")
+            self.root.after(60, self.draw_classic); return
+        if st not in ("live", "approval"):
+            self.live_since = None
+        elif getattr(self, "live_since", None) is None:
+            self.live_since = t
+        small = st == "live" and t - self.live_since > SHRINK_AFTER
+        size = 300 if st == "approval" else 180 if small else 560
+        self.place(size, "top" if st == "approval" else "corner" if small else "centre")
+        m, k = size / 2, size / 560
+        col = {"approval": GOLD, "error": RED}.get(st, CYAN)
+        lv = self.level if st == "live" else 0.15 + 0.1 * math.sin(t * 5)
+
+        def arc(r, a, e, w, colour):
+            r *= k
+            c.create_arc(m - r, m - r, m + r, m + r, start=a % 360, extent=e, style="arc",
+                         outline=colour, width=max(1, w * k))
+        c.create_oval(m - 262 * k, m - 262 * k, m + 262 * k, m + 262 * k, fill="#03111a", outline=DIM, width=2)
+        for i in range(72):
+            a, r2 = math.radians(i * 5 + t * 4), 252 if i % 6 else 244
+            c.create_line(m + 256 * k * math.cos(a), m + 256 * k * math.sin(a),
+                          m + r2 * k * math.cos(a), m + r2 * k * math.sin(a), fill=col if i % 6 == 0 else DIM)
+        for i in range(3):
+            arc(228, t * 25 + i * 120, 80, 7, DIM); arc(228, t * 25 + i * 120, 26, 7, col)
+            arc(206, -t * 48 + i * 120, 52, 2, col)
+        for i in range(10):
+            arc(188, t * 14 + i * 36, 24, 11, "#0a3a4a")
+        for i in range(60):
+            a = math.radians(i * 6)
+            h = 8 + 62 * lv * (0.45 + 0.55 * abs(math.sin(i * 1.7 + t * 9)))
+            c.create_line(m + 108 * k * math.cos(a), m + 108 * k * math.sin(a),
+                          m + (108 + h) * k * math.cos(a), m + (108 + h) * k * math.sin(a),
+                          fill=col, width=max(1, 3 * k))
+        g = (92 + 8 * lv) * k
+        c.create_oval(m - g, m - g, m + g, m + g, fill="#062532", outline=col, width=2)
+        title = {"connecting": "CONNECTING", "live": "ONLINE", "approval": "APPROVAL\nNEEDED",
+                 "error": "PROBLEM"}[st]
+        c.create_text(m, m - 6 * k, text="J.A.R.V.I.S" if st == "live" else title, fill=col, justify="center",
+                      font=("Bahnschrift", -max(11, int(28 * k)), "bold"))
+        if st == "live" and not small:
+            c.create_text(m, m + 26 * k, text="click to end", fill="#7fb9c9", font=("Bahnschrift", -int(15 * k)))
+        if self.note:
+            c.create_rectangle(m - 200 * k, m + 108 * k, m + 200 * k, m + 150 * k, fill="#1a0706", outline=RED)
+            c.create_text(m, m + 129 * k, text=self.note, fill="white", font=("Bahnschrift", -int(17 * k)))
+        self.root.after(40, self.draw_classic)
+
+
+if __name__ == "__main__":
+    guard = socket.socket()
+    try:
+        guard.bind(("127.0.0.1", 47831))     # only one Jarvis at a time
+    except OSError:
+        sys.exit("Jarvis is already running")
+    try:
+        Jarvis(dry="--dry" in sys.argv).root.mainloop()
+    except Exception:
+        logging.exception("crashed"); raise

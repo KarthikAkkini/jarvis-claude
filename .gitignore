@@ -1,0 +1,16 @@
+# Personal: voiceprints, recordings, logs, notes, reminders and the journal stay on this PC only
+voice.npz
+voice_id.npz
+other_voices/
+my_voice/
+*.wav
+jarvis.log
+journal.jsonl
+notes.json
+reminders.json
+force_offline
+*.tmp
+# Big downloaded models: get them with get_models.py
+models/
+__pycache__/
+*.pyc
