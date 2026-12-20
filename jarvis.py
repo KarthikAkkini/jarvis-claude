@@ -13,6 +13,7 @@ import instant
 import hud
 import offline
 import jot
+import screen
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 WAKE_THRESHOLD = 0.3      # raise to 0.5 if it wakes by mistake, lower to 0.2 if it misses you
@@ -79,6 +80,7 @@ class Jarvis:
         self.c.bind("<Button-1>", self.click)
         self.c.bind("<Button-3>", lambda e: self.quit())
         self.size = None
+        self.screen = screen.Agent(r)         # "click Save", "show numbers": the screen agent (screen.py)
         threading.Thread(target=self.listen, daemon=True).start()
         threading.Thread(target=self.control, daemon=True).start()
         self.draw()
@@ -201,7 +203,9 @@ class Jarvis:
                         if j:
                             threading.Thread(target=lambda j=j: self.speak(jot.run(*j), "jot %s" % j[0]), daemon=True).start()
                             continue
-                        cmd = None if self.ears.switch_for(text) else instant.parse(text)   # a clear "switch to Code" wins
+                        if self.screen.busy() and screen.CANCEL.fullmatch(text):
+                            self.screen.cancel(); continue          # "stop" while the lens is up: no click
+                        cmd = None if self.ears.switch_for(text) else (instant.parse(text) or screen.parse(text))   # a clear "switch to Code" wins
                         if cmd:                  # "open Photoshop", "move the cursor left": done here at once, no wait for Claude
                             threading.Thread(target=self.do_instant, args=(cmd,), daemon=True).start()
                             continue
@@ -314,7 +318,12 @@ class Jarvis:
                     self.bridge.ask("show"); self.fail("Call did not start. Check Claude."); break
 
     def do_instant(self, cmd):
-        """Runs a whitelisted PC action (instant.py) during a call and says a word or two in Jarvis's voice."""
+        """Runs a whitelisted PC action (instant.py) or a screen click (screen.py) during a call, and says a word or two."""
+        if cmd[0] == "scr":
+            said = self.screen.run(cmd)
+            if said:
+                self.speak(said, "screen")
+            return
         r = str(instant.run(*cmd)); logging.info("instant %s %s: %s", cmd[0], cmd[1], r)
         said = instant.say_for(cmd, r)
         if said and cmd[1] not in ("playpause", "next", "prev", "mute"):   # don't talk over the video
@@ -416,10 +425,17 @@ class Jarvis:
                     if said:
                         self.voice.say(said)
                     self.last_sound = time.time(); continue
+                if self.screen.busy() and screen.CANCEL.fullmatch(text):
+                    self.screen.cancel(); continue
                 quick = offline.local_answer(text)
                 cmd = None if quick else instant.parse(text)
+                scr = None if quick or cmd else screen.parse(text)
                 if quick:
                     self.voice.say(quick)
+                elif scr:
+                    said = self.screen.run(scr); logging.info("offline: screen %s", scr[1])
+                    if said:
+                        self.voice.say(said)
                 elif cmd and (lambda r: not r.startswith("no ") and " 0 window" not in r and (self.voice.say(instant.say_for(cmd, r)) or True))(str(instant.run(*cmd))):
                     logging.info("offline: did %s %s", cmd[0], cmd[1])
                 else:
