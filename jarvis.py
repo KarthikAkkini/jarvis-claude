@@ -22,8 +22,12 @@ SPEECH_LEVEL = 500        # microphone level that counts as sound
 OFFLINE_MODE = True        # no internet: Jarvis talks on its own (local model + offline voice)
 OFFLINE_QUIET = 60         # offline chat ends after this many seconds of silence
 MINIMIZE_ON_WAKE = True    # after "Hey Jarvis" connects, Claude's window goes to the taskbar (the call keeps running)
-CHAT_FIRST = True        # "Hey Jarvis" opens a fresh chat in Claude mode; say "Jarvis, switch to Code" to move.
+CHAT_FIRST = True        # "Hey Jarvis" starts the call in START_MODE; say "Jarvis, switch to Code / Chat" to move.
                           # False: the call starts in whatever chat or session is on screen, as before.
+START_MODE = "code"       # "code": straight into Claude Code (it can work on the PC). "chat": a fresh Claude chat first.
+                          # Code calls go only to the Code session named in jarvis_session.txt ("Jarvis voice calls");
+                          # without that session Jarvis opens a fresh chat instead.
+CONNECT_WAIT = 40         # seconds to wait for a Code call to show up before saying it did not start
 RATE, CHUNK = 16000, 1280
 KEY, CYAN, DIM, GOLD, RED = "#010203", "#38e1ff", "#0e5c73", "#ffb43a", "#ff5548"
 
@@ -197,10 +201,9 @@ class Jarvis:
                         if j:
                             threading.Thread(target=lambda j=j: self.speak(jot.run(*j), "jot %s" % j[0]), daemon=True).start()
                             continue
-                        cmd = None if re.search(r"\b(code|chat)\b", text, re.I) else instant.parse(text)
-                        if cmd:                  # "open Photoshop": done here at once, no wait for Claude
-                            threading.Thread(target=lambda c=cmd: logging.info("instant %s %s: %s", c[0], c[1], instant.run(*c)),
-                                             daemon=True).start()
+                        cmd = None if self.ears.switch_for(text) else instant.parse(text)   # a clear "switch to Code" wins
+                        if cmd:                  # "open Photoshop", "move the cursor left": done here at once, no wait for Claude
+                            threading.Thread(target=self.do_instant, args=(cmd,), daemon=True).start()
                             continue
                         want = self.ears.switch_for(text, self.mode)
                         logging.info("call phrase: voice %.2f ok, switch asked: %s, mode %s", v, want, self.mode)
@@ -242,13 +245,19 @@ class Jarvis:
             self.state, self.note = "connecting", ""
             if OFFLINE_MODE and not self.dry and not offline.online():
                 self.offline_chat(); continue
+            if OFFLINE_MODE and not self.dry and os.path.exists(os.path.join(HERE, "force_backup")):
+                self.offline_chat(cloud=offline.omni_up()); continue
             if CHAT_FIRST:
-                r = self.bridge.ask("drychat" if self.dry else "wake")
+                r = self.bridge.ask(("drywake" if self.dry else "wake") + START_MODE)
                 if r.get("ok") and r.get("mode") and not self.dry:
                     self.mode = r["mode"]
-                elif not r.get("ok"):            # no mode switch found: fall back to the chat on screen
-                    logging.info("chat first failed: %s", r)
-                    r = self.bridge.ask("dry" if self.dry else "start"); self.mode = self.bridge.ask("mode").get("mode")
+                elif not r.get("ok") and START_MODE != "chat":
+                    # No "Jarvis voice calls" session (or Code failed): a fresh chat instead. Never a call in
+                    # whatever session is on screen, so other work is never interrupted.
+                    logging.info("%s first failed: %s", START_MODE, r)
+                    r = self.bridge.ask("drywakechat" if self.dry else "wakechat")
+                    if r.get("ok") and r.get("mode") and not self.dry:
+                        self.mode = r["mode"]
             else:
                 r = self.bridge.ask("dry" if self.dry else "start")
             logging.info("start %s", r)
@@ -256,6 +265,11 @@ class Jarvis:
                 time.sleep(1.5)                  # let the call connect, then tuck Claude away; approvals still pop it up
                 logging.info("minimize %s", self.bridge.ask("minimize"))
             if not r.get("ok"):
+                logging.info("claude unavailable: %s", r)
+                if OFFLINE_MODE and not self.dry and offline.omni_up():
+                    self.offline_chat(cloud=True); continue
+                if OFFLINE_MODE and not self.dry:
+                    self.offline_chat(); continue
                 self.fail(r.get("error", "Could not reach Claude")); continue
             if self.dry:
                 self.state = "live"; self.stop_call.wait(4); self.state = "idle"; continue
@@ -286,7 +300,7 @@ class Jarvis:
                     misses += 1
                     if misses >= 2 or self.wake.is_set():   # a wake word here starts a new call at once
                         logging.info("call closed in Claude"); self.state = "idle"; self.reopen.set(); break
-                elif time.time() - began > (6 if CHAT_FIRST and self.mode == "chat" else 20):
+                elif time.time() - began > (6 if CHAT_FIRST and self.mode == "chat" else CONNECT_WAIT):
                     if CHAT_FIRST and self.mode == "chat":
                         # Chat mode may name its call buttons differently, so the call can be running unseen.
                         # Keep listening for "switch to Code" instead of giving up; note the names once to learn them.
@@ -294,7 +308,17 @@ class Jarvis:
                             b = self.bridge.ask("buttons")
                             logging.info("chat call not seen, voice controls: %s | buttons: %s", b.get("voice"), b.get("names"))
                         self.state = "live"; continue
+                    time.sleep(2)                # one last look: a slow call often shows up just now
+                    if self.bridge.ask("status").get("call"):
+                        connected = True; self.state = "live"; logging.info("call seen late"); continue
                     self.bridge.ask("show"); self.fail("Call did not start. Check Claude."); break
+
+    def do_instant(self, cmd):
+        """Runs a whitelisted PC action (instant.py) during a call and says a word or two in Jarvis's voice."""
+        r = str(instant.run(*cmd)); logging.info("instant %s %s: %s", cmd[0], cmd[1], r)
+        said = instant.say_for(cmd, r)
+        if said and cmd[1] not in ("playpause", "next", "prev", "mute"):   # don't talk over the video
+            self.speak(said, "instant")
 
     def speak(self, text, why=""):
         """Says something in Jarvis's own (offline) voice, online or not."""
@@ -340,9 +364,10 @@ class Jarvis:
             except Exception:
                 logging.exception("reminder clock"); time.sleep(30)
 
-    def offline_chat(self):
-        """No internet: listen, think with the local model, answer with the offline voice."""
-        self.state, self.note = "offline", ""; logging.info("offline mode")
+    def offline_chat(self, cloud=False):
+        """No internet (local model) or Claude unavailable (cloud=True: OmniRoute's free models). Jarvis's own voice."""
+        self.cloud = cloud
+        self.state, self.note = "offline", ""; logging.info("offline mode%s", " (backup cloud brain)" if cloud else "")
         try:
             if self.ears is None:
                 self.ears = sp.Ears()
@@ -350,14 +375,16 @@ class Jarvis:
                 self.voice = offline.Voice()
             if self.brain is None:
                 self.brain = offline.Brain()
-            ready = offline.start_ollama()
+            ready = offline.start_omni() if cloud else offline.start_ollama()
         except Exception:
             logging.exception("offline start"); self.fail("Offline mode could not start"); return
         if not ready:
-            self.voice.say("No internet right now, and my offline brain won't start. Sorry about that.")
+            self.voice.say("I'm sorry, Karthik. There's no internet right now, and my offline brain won't start.")
             time.sleep(5); self.state = "idle"; return
-        threading.Thread(target=self.brain.warm, daemon=True).start()
-        self.voice.say("Hey Karthik. No internet right now, so it's just me, running offline. What's up?")
+        if not cloud:
+            threading.Thread(target=self.brain.warm, daemon=True).start()
+        self.voice.say("Hello Karthik. Claude isn't available right now, so I'm on my backup brain. How can I help?" if cloud else
+                       "Hello Karthik. There's no internet right now, so I'm running offline. How can I help?")
         while not self.offq.empty():
             self.offq.get_nowait()
         self.last_sound = time.time(); back = False
@@ -380,9 +407,9 @@ class Jarvis:
                     if offline.go_online():
                         logging.info("offline: back online, starting Claude")
                         self.voice.say("Back online. Connecting you to Claude now."); back = True; break
-                    self.voice.say("I tried, but there's still no internet. I'll stay offline for now."); continue
+                    self.voice.say("Sorry, there's still no internet, so I'll stay offline for now."); continue
                 if offline.BYE.search(text):
-                    self.voice.say("Alright, talk to you later."); break
+                    self.voice.say("Of course. I'm here whenever you need me."); break
                 j = jot.parse(text)
                 if j:
                     said = jot.run(*j); logging.info("offline: jot %s", j[0]); jot.log("offline", "Jarvis", said)
@@ -396,11 +423,11 @@ class Jarvis:
                 elif cmd and (lambda r: not r.startswith("no ") and " 0 window" not in r and (self.voice.say(instant.say_for(cmd, r)) or True))(str(instant.run(*cmd))):
                     logging.info("offline: did %s %s", cmd[0], cmd[1])
                 else:
-                    t = time.time(); full = self.brain.reply(text, self.voice.say); jot.log("offline", "Jarvis", full)
+                    t = time.time(); full = self.brain.reply(text, self.voice.say, cloud=cloud); jot.log("offline", "Jarvis", full)
                     logging.info("offline: answered in %.1f s", time.time() - t)
                 self.last_sound = time.time()
             except Exception:
-                logging.exception("offline turn"); self.voice.say("Sorry, my offline brain tripped up. Say that again?")
+                logging.exception("offline turn"); self.voice.say("Sorry, I didn't catch that. Could you say it again, please?")
         for _ in range(100):
             if not self.voice.busy():
                 break
@@ -457,8 +484,8 @@ class Jarvis:
             size = 300 if st == "approval" else 200 if small else 560
             where = "top" if st == "approval" else "corner" if small else "centre"
         self.place(size, where)
-        title = {"reminder": "REMINDER", "offline": "OFFLINE", "connecting": "CONNECTING", "live": "J.A.R.V.I.S", "approval": "APPROVAL NEEDED", "error": "PROBLEM"}.get(st, "")
-        sub = {"offline": "local brain", "live": ("click to end" if size > 300 else ""), "approval": "check Claude",
+        title = {"reminder": "REMINDER", "offline": ("BACKUP" if getattr(self, "cloud", False) else "OFFLINE"), "connecting": "CONNECTING", "live": "J.A.R.V.I.S", "approval": "APPROVAL NEEDED", "error": "PROBLEM"}.get(st, "")
+        sub = {"offline": ("free cloud brain" if getattr(self, "cloud", False) else "local brain"), "live": ("click to end" if size > 300 else ""), "approval": "check Claude",
                "connecting": (self.mode or "").upper()}.get(st, "")
         try:
             v = getattr(self, "voice", None); lvl = max(self.level, v.level if v else 0.0)
