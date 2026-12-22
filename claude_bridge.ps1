@@ -21,12 +21,12 @@ $AE = [System.Windows.Automation.AutomationElement]
 $cond = New-Object System.Windows.Automation.PropertyCondition($AE::ControlTypeProperty, [System.Windows.Automation.ControlType]::Button)
 
 function Get-ClaudeHandle {
+  # Claude's window on screen (also minimised) comes first. The process's "main window" can be a hidden spare
+  # window, and looking there made status miss live calls and End call press nothing.
+  $v = @(Get-ShownWindows); if ($v.Count) { return $v[0] }
   $p = Get-Process claude -ErrorAction SilentlyContinue |
     Where-Object { $_.MainWindowHandle -ne 0 -and $_.Path -like '*\WindowsApps\Claude_*' } | Select-Object -First 1
   if ($p) { return $p.MainWindowHandle }
-  # Minimised, Claude's process can report no main window: find its visible (also minimised) window ourselves,
-  # so status and End call look at the window the call is in, not a hidden spare one.
-  $v = @(Get-ShownWindows); if ($v.Count) { return $v[0] }
   if ($script:hidden -ne [IntPtr]::Zero -and [J.W]::IsWindow($script:hidden)) { return $script:hidden }
   foreach ($h in (Get-HiddenWindows)) { if (Get-ClaudeButtons $h | Where-Object { $_.Current.Name -match '^(Talk to Claude|End call)$' }) { $script:hidden = $h; return $h } }
   [IntPtr]::Zero
@@ -186,6 +186,9 @@ function Start-InMode($want, $dry, $adopt = $false) {
   $h = Get-Window
   if ($h -eq [IntPtr]::Zero) { return @{ ok = $false; error = 'Claude app not found' } }
   $wasHidden = -not [J.W]::IsWindowVisible($h)
+  # A call started in a minimised window never shows up to status checks (Claude stops updating a minimised
+  # window), so restore it without taking focus first; Jarvis minimises it again once the call is seen.
+  if (-not $wasHidden -and [J.W]::IsIconic($h) -and -not $dry) { [void][J.W]::ShowWindow($h, 4); Start-Sleep -Milliseconds 700 }
   $label = @{ chat = 'Claude'; code = 'Code' }[$want]
   try {
     $radio = $null
@@ -291,15 +294,17 @@ while ($null -ne ($line = [Console]::In.ReadLine())) {
       'end'    {
         $h = Get-ClaudeHandle; $r = @{ ok = $true }
         if ($h -ne [IntPtr]::Zero) {
-          $b = Find-End (Get-ClaudeButtons $h)
-          if ($b -and [J.W]::IsIconic($h)) {
-            # A minimised window ignores the press: restore it without focus, end the call, then minimise it again.
-            [void][J.W]::ShowWindow($h, 4); Start-Sleep -Milliseconds 600
-            $b = Find-End (Get-ClaudeButtons $h)
-            if ($b) { Invoke-Button $b; $r.ended = $true }
-            for ($i = 0; $i -lt 8 -and (Find-End (Get-ClaudeButtons $h)); $i++) { Start-Sleep -Milliseconds 250 }
-            [void][J.W]::ShowWindow($h, 7)
-          } elseif ($b) { Invoke-Button $b; $r.ended = $true }
+          # Minimised, Claude can hide the End call button or ignore the press: restore it without focus first,
+          # end the call, wait until the button is gone, then minimise it again.
+          $wasMin = [J.W]::IsIconic($h)
+          if ($wasMin) { [void][J.W]::ShowWindow($h, 4) }
+          $b = $null
+          for ($i = 0; $i -lt 8 -and -not $b; $i++) { $b = Find-End (Get-ClaudeButtons $h); if (-not $b) { Start-Sleep -Milliseconds 300 } }
+          if ($b) {
+            Invoke-Button $b; $r.ended = $true
+            for ($i = 0; $i -lt 12 -and (Find-End (Get-ClaudeButtons $h)); $i++) { Start-Sleep -Milliseconds 250 }
+          }
+          if ($wasMin) { [void][J.W]::ShowWindow($h, 7) }
         }
       }
       'minimize' {   # to the taskbar without taking focus; a hidden (tray) window is left hidden
