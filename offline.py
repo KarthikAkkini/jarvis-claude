@@ -1,6 +1,7 @@
 """Jarvis's offline mode: when there's no internet, Jarvis listens, thinks and talks on its own.
 
-Brain: a local model through Ollama (qwen2.5:3b). Voice: Piper's "Kusal" (polished English, South Asian accent) (models/piper).
+Brain: a local model through Ollama (qwen2.5:3b). Voice: Kokoro (natural, runs on this PC, models/kokoro-multi-lang-v1_0),
+or Piper's "Kusal" (models/piper) if Kokoro isn't downloaded.
 Hearing is the same as online (faster-whisper on this PC). Nothing here needs the internet."""
 import datetime, json, logging, os, queue, re, socket, threading, time, urllib.request
 import numpy as np
@@ -8,7 +9,10 @@ import numpy as np
 HERE = os.path.dirname(os.path.abspath(__file__))
 MODEL = "qwen2.5:3b"
 OLLAMA = "http://127.0.0.1:11434"
-VOICE = os.path.join(HERE, "models", "piper", "en_US-kusal-medium.onnx")
+VOICE = os.path.join(HERE, "models", "piper", "en_US-kusal-medium.onnx")     # fallback voice
+KOKORO = os.path.join(HERE, "models", "kokoro-multi-lang-v1_0")
+KOKORO_VOICE = "af_heart"    # warm and natural. Others to try: am_michael, bm_george, bm_fable, af_sky, am_puck
+KOKORO_SPEED = 1.0           # 1.1 talks a little faster
 OMNI = "http://127.0.0.1:20128/v1"   # OmniRoute: free cloud models, the backup brain when Claude can't take the call
 OMNI_KEY_FILE = os.path.join(HERE, "omniroute_key.txt")   # the key OmniRoute's dashboard gives you (kept out of git)
 OMNI_MODEL = "gemini/gemini-3.1-flash-lite"   # fast free model; "auto" also works once more providers are added
@@ -97,18 +101,31 @@ def start_ollama():
 class Voice:
     """Speaks sentence by sentence as they arrive, so the first words come out quickly."""
     def __init__(self):
-        try:
-            from piper_tts import PiperVoice
-        except ImportError:
-            from piper import PiperVoice
-        self.v = PiperVoice.load(VOICE)
-        self.rate = self.v.config.sample_rate
+        self.kokoro = None
+        if os.path.exists(os.path.join(KOKORO, "model.onnx")):
+            try:
+                self.kokoro, self.sid = _load_kokoro()
+                self.rate = self.kokoro.sample_rate
+            except Exception:
+                logging.exception("kokoro voice failed, using piper"); self.kokoro = None
+        if self.kokoro is None:
+            try:
+                from piper_tts import PiperVoice
+            except ImportError:
+                from piper import PiperVoice
+            self.v = PiperVoice.load(VOICE)
+            self.rate = self.v.config.sample_rate
         self.q, self.speaking, self.level = queue.Queue(), False, 0.0
         self.stop = threading.Event()
         threading.Thread(target=self._play, daemon=True).start()
         self.say_now("")                      # warm up, so the first real sentence is quick
 
     def audio(self, text):
+        if self.kokoro is not None:
+            if not text.strip():
+                return np.zeros(0, np.int16)
+            a = np.asarray(self.kokoro.generate(text, sid=self.sid, speed=KOKORO_SPEED).samples, np.float32)
+            return (np.clip(a, -1, 1) * 32767).astype(np.int16)
         chunks = list(self.v.synthesize(text)) if text.strip() else []
         return np.concatenate([c.audio_int16_array for c in chunks]) if chunks else np.zeros(0, np.int16)
 
@@ -149,6 +166,23 @@ class Voice:
                 if self.q.empty():
                     time.sleep(0.35)          # let the room go quiet before listening again
                     self.speaking = False
+
+
+def _load_kokoro():
+    """The Kokoro voice through sherpa-onnx, with voice_words.txt teaching it names like Karthik and Claude."""
+    import sherpa_onnx as so
+    d = KOKORO
+    lex = ",".join(p for p in (os.path.join(HERE, "voice_words.txt"), os.path.join(d, "lexicon-us-en.txt"),
+                               os.path.join(d, "lexicon-zh.txt")) if os.path.exists(p))
+    cfg = so.OfflineTtsConfig(model=so.OfflineTtsModelConfig(kokoro=so.OfflineTtsKokoroModelConfig(
+        model=os.path.join(d, "model.onnx"), voices=os.path.join(d, "voices.bin"), tokens=os.path.join(d, "tokens.txt"),
+        data_dir=os.path.join(d, "espeak-ng-data"), dict_dir=os.path.join(d, "dict"), lexicon=lex), num_threads=8),
+        max_num_sentences=1)
+    tts = so.OfflineTts(cfg)
+    names = ("af_alloy af_aoede af_bella af_heart af_jessica af_kore af_nicole af_nova af_river af_sarah af_sky am_adam "
+             "am_echo am_eric am_fenrir am_liam am_michael am_onyx am_puck am_santa bf_alice bf_emma bf_isabella bf_lily "
+             "bm_daniel bm_fable bm_george bm_lewis").split()
+    return tts, names.index(KOKORO_VOICE) if KOKORO_VOICE in names else 3
 
 
 class Brain:

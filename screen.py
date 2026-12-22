@@ -376,11 +376,14 @@ class Agent:
                 self.lens[0].close()
             self.lens = None
         self._on_main(drop)
+        self.last = why or "clicked"            # the screen agent (agent.py) reads this to know what happened
         if why:
             logging.info("screen click cancelled (%s)", why)
             return "" if why != "voice" else "Okay, I left it."
         r = self.eyes.ask("click %d %d %s %d" % (cx, cy, kind, os.getpid()))
         logging.info("screen %s %r (%s): %s", kind, item["n"][:30], item["t"], r)
+        if not r.get("ok"):
+            self.last = "refused"
         if r.get("claude"):
             return "Claude popped up over that spot, so I didn't click. Approvals stay with you."
         if r.get("orb"):

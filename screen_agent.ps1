@@ -2,7 +2,11 @@
 #   list <jarvis pid>     clickable things in the window you are using (name, kind, rectangle), in screen pixels
 #   click <x> <y> <kind> <jarvis pid>  moves the pointer there and clicks (kind: click, dclick, rclick)
 #   cursor                where the pointer is now
-# It never looks into or clicks on the Claude app: approvals there stay with you.
+#   shot <png path>       a screenshot of the whole screen, in screen pixels
+#   type <base64 text> <jarvis pid>   types the text where the keyboard focus is (never into a password box)
+#   key <name> <jarvis pid>           one key or shortcut from a fixed list (enter, tab, ctrl+l, ...)
+#   scroll <x> <y> <notches>          scrolls at that spot (positive = down)
+# It never looks into, clicks, types or presses keys in the Claude app: approvals there stay with you.
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
 Add-Type -Namespace S -Name W -MemberDefinition @'
@@ -22,6 +26,40 @@ Add-Type -Namespace S -Name W -MemberDefinition @'
 [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
 [StructLayout(LayoutKind.Sequential)] public struct POINT { public int X; public int Y; }
 '@
+Add-Type -AssemblyName System.Drawing
+Add-Type -TypeDefinition @'
+using System; using System.Runtime.InteropServices;
+public static class K {
+  [StructLayout(LayoutKind.Sequential)] struct KI { public ushort vk, scan; public uint flags, time; public IntPtr extra; }
+  [StructLayout(LayoutKind.Sequential)] struct MI { public int dx, dy; public uint data, flags, time; public IntPtr extra; }
+  [StructLayout(LayoutKind.Explicit)] struct U { [FieldOffset(0)] public KI k; [FieldOffset(0)] public MI m; }
+  [StructLayout(LayoutKind.Sequential)] struct IN { public uint type; public U u; }
+  [DllImport("user32.dll", SetLastError=true)] static extern uint SendInput(uint n, IN[] i, int size);
+  static void Send(ushort vk, ushort scan, uint flags) {
+    var i = new IN[1]; i[0].type = 1; i[0].u.k = new KI { vk = vk, scan = scan, flags = flags };
+    SendInput(1, i, Marshal.SizeOf(typeof(IN)));
+  }
+  public static void Text(string s) {      // real typing, one character at a time, in any language
+    foreach (char c in s) {
+      if (c == '\n') { Key(0x0D); continue; }
+      Send(0, c, 4); Send(0, c, 4 | 2); System.Threading.Thread.Sleep(4);
+    }
+  }
+  public static void Key(ushort vk) { Send(vk, 0, 0); Send(vk, 0, 2); }
+  public static void Down(ushort vk) { Send(vk, 0, 0); }
+  public static void Up(ushort vk) { Send(vk, 0, 2); }
+  public static void Wheel(int notches) {
+    var i = new IN[1]; i[0].type = 0; i[0].u.m = new MI { data = (uint)(-120 * notches), flags = 0x0800 };
+    SendInput(1, i, Marshal.SizeOf(typeof(IN)));
+  }
+}
+'@
+# The only keys and shortcuts Jarvis may press. Nothing that closes windows (Alt+F4, Ctrl+W) or quits apps.
+$keymap = @{ enter = 0x0D; tab = 0x09; escape = 0x1B; esc = 0x1B; backspace = 0x08; delete = 0x2E; space = 0x20
+  up = 0x26; down = 0x28; left = 0x25; right = 0x27; home = 0x24; end = 0x23; pageup = 0x21; pagedown = 0x22 }
+$combos = @{ 'ctrl+l' = @(0x11, 0x4C); 'ctrl+f' = @(0x11, 0x46); 'ctrl+t' = @(0x11, 0x54); 'ctrl+a' = @(0x11, 0x41)
+  'ctrl+c' = @(0x11, 0x43); 'ctrl+v' = @(0x11, 0x56); 'ctrl+z' = @(0x11, 0x5A); 'alt+left' = @(0x12, 0x25); 'alt+right' = @(0x12, 0x27)
+  'ctrl+tab' = @(0x11, 0x09); 'ctrl+shift+tab' = @(0x11, 0x10, 0x09); 'shift+enter' = @(0x10, 0x0D); 'f5' = @(0x74) }
 $AE = [System.Windows.Automation.AutomationElement]
 $CT = [System.Windows.Automation.ControlType]
 $kinds = @{ }
@@ -37,7 +75,7 @@ foreach ($k in 'Pane','Text','Image','Custom','Group') { try { $weak[$CT::$k.Id]
 # so every element in the control view is fetched with its properties cached and filtered here.
 $cond = [System.Windows.Automation.Automation]::ControlViewCondition
 $cache = New-Object System.Windows.Automation.CacheRequest
-foreach ($p in $AE::NameProperty, $AE::ControlTypeProperty, $AE::BoundingRectangleProperty, $AE::IsEnabledProperty, $AE::IsOffscreenProperty) { $cache.Add($p) }
+foreach ($p in $AE::NameProperty, $AE::ControlTypeProperty, $AE::BoundingRectangleProperty, $AE::IsEnabledProperty, $AE::IsOffscreenProperty, $AE::IsPasswordProperty) { $cache.Add($p) }
 $cache.AutomationElementMode = [System.Windows.Automation.AutomationElementMode]::None
 
 function Get-ProcInfo($h) {
@@ -88,7 +126,9 @@ function Get-List($skip) {
       $cx = $r.X + $r.Width / 2; $cy = $r.Y + $r.Height / 2
       if ($cx -lt $wr.Left -or $cx -gt $wr.Right -or $cy -lt $wr.Top -or $cy -gt $wr.Bottom) { continue }
       $n = "$($c.Name)".Trim(); if ($n.Length -gt 80) { $n = $n.Substring(0, 80) }
-      [void]$items.Add(@{ n = $n; t = $kind; r = @([int]$r.X, [int]$r.Y, [int]$r.Width, [int]$r.Height) })
+      $it = @{ n = $n; t = $kind; r = @([int]$r.X, [int]$r.Y, [int]$r.Width, [int]$r.Height) }
+      if ($c.IsPassword) { $it.p = $true }       # a password box: Jarvis never types into it
+      [void]$items.Add($it)
       if ($items.Count -ge 600) { break }
     } catch {}
   }
@@ -111,12 +151,47 @@ function Invoke-Click($x, $y, $kind, $skip) {
   @{ ok = $true; app = $info.name }
 }
 
+function Test-Keyboard($skip) {
+  # Where key presses would land now: never the Claude app, never Jarvis itself, never a password box.
+  $info = Get-ProcInfo ([S.W]::GetForegroundWindow())
+  if (Test-Claude $info) { return 'claude' }
+  if ($info.id -eq $skip) { return 'jarvis' }
+  try { if ($AE::FocusedElement.Current.IsPassword) { return 'password' } } catch {}
+  $null
+}
+
+function Save-Shot($path) {
+  $b = $AE::RootElement.Current.BoundingRectangle
+  $bmp = New-Object System.Drawing.Bitmap ([int]$b.Width), ([int]$b.Height)
+  $g = [System.Drawing.Graphics]::FromImage($bmp)
+  $g.CopyFromScreen([int]$b.X, [int]$b.Y, 0, 0, $bmp.Size)
+  $bmp.Save($path, [System.Drawing.Imaging.ImageFormat]::Png); $g.Dispose(); $bmp.Dispose()
+  $t = Get-Target 0
+  @{ ok = $true; screen = @([int]$b.X, [int]$b.Y, [int]$b.Width, [int]$b.Height); window = $(if ($t) { Get-Title $t.h } else { '' }); app = $(if ($t) { $t.info.name } else { '' }) }
+}
+
 while ($null -ne ($line = [Console]::In.ReadLine())) {
   try {
     $a = $line.Trim() -split '\s+'
     switch ($a[0]) {
       'list'   { $r = Get-List ([int]$a[1]) }
       'click'  { $r = Invoke-Click ([int]$a[1]) ([int]$a[2]) $a[3] ([int]$a[4]) }
+      'shot'   { $r = Save-Shot ($line.Trim().Substring(5)) }
+      'type'   {
+        $why = Test-Keyboard ([int]$a[2])
+        if ($why) { $r = @{ ok = $false; refused = $why } }
+        else { [K]::Text([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($a[1]))); $r = @{ ok = $true } }
+      }
+      'key'    {
+        $why = Test-Keyboard ([int]$a[2]); $k = $a[1].ToLower()
+        if ($why -and $why -ne 'password') { $r = @{ ok = $false; refused = $why } }
+        elseif ($keymap.ContainsKey($k)) { [K]::Key([uint16]$keymap[$k]); $r = @{ ok = $true } }
+        elseif ($combos.ContainsKey($k)) {
+          $c = $combos[$k]; foreach ($v in $c) { [K]::Down([uint16]$v) }; [array]::Reverse($c); foreach ($v in $c) { [K]::Up([uint16]$v) }; [array]::Reverse($c)
+          $r = @{ ok = $true }
+        } else { $r = @{ ok = $false; refused = 'key not allowed' } }
+      }
+      'scroll' { [void][S.W]::SetCursorPos([int]$a[1], [int]$a[2]); Start-Sleep -Milliseconds 30; [K]::Wheel([int]$a[3]); $r = @{ ok = $true } }
       'cursor' { $p = New-Object S.W+POINT; [void][S.W]::GetCursorPos([ref]$p); $r = @{ ok = $true; x = $p.X; y = $p.Y } }
       default  { $r = @{ ok = $false; error = 'unknown command' } }
     }
