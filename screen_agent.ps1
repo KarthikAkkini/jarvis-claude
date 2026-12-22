@@ -6,6 +6,7 @@
 #   type <base64 text> <jarvis pid>   types the text where the keyboard focus is (never into a password box)
 #   key <name> <jarvis pid>           one key or shortcut from a fixed list (enter, tab, ctrl+l, ...)
 #   scroll <x> <y> <notches>          scrolls at that spot (positive = down)
+#   window <min|max|close> <app>   minimises, maximises or closes that app's window (never the Claude app)
 #   front                 the app and title of the window in front (quick)
 #   focus <app or title words>        brings that app's open window to the front (never the Claude app)
 # It never looks into, clicks, types or presses keys in the Claude app: approvals there stay with you.
@@ -19,6 +20,7 @@ Add-Type -Namespace S -Name W -MemberDefinition @'
 [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr h);
 [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr h, int c);
 [DllImport("user32.dll")] public static extern bool BringWindowToTop(IntPtr h);
+[DllImport("user32.dll")] public static extern bool PostMessage(IntPtr h, uint m, IntPtr w, IntPtr l);
 [DllImport("user32.dll")] public static extern void keybd_event(byte vk, byte scan, uint f, IntPtr e);
 public delegate bool EnumProc(IntPtr h, IntPtr l);
 [DllImport("user32.dll")] public static extern bool EnumWindows(EnumProc f, IntPtr l);
@@ -173,8 +175,8 @@ function Test-Keyboard($skip) {
   $null
 }
 
-function Set-Focus($want) {
-  # Windows only lets the app you last used pull a window forward; a tap of Alt first lifts that lock.
+function Find-AppWindow($want) {
+  # The most recently used top-level window of that app (by process name or title words). Never the Claude app.
   $want = $want.ToLower().Trim(); $best = $null
   $wins = New-Object System.Collections.ArrayList
   [void][S.W]::EnumWindows({ param($h, $l) if ([S.W]::IsWindowVisible($h) -and [S.W]::GetWindowTextLength($h) -gt 0) { [void]$wins.Add($h) }; $true }, [IntPtr]::Zero)
@@ -185,6 +187,25 @@ function Set-Focus($want) {
     $title = (Get-Title $h).ToLower()
     if ($info.name.ToLower() -eq $want -or $info.name.ToLower() -like "$want*" -or $title -like "*$want*") { $best = $h; break }
   }
+  $best
+}
+
+function Set-Window($how, $want) {
+  # min: minimise it; max: maximise it; close: ask it to close, like its X button (it can still ask to save work).
+  $h = if ($want -in @('this', 'it', '')) { $f = [S.W]::GetForegroundWindow(); if (Test-Claude (Get-ProcInfo $f)) { $null } else { $f } } else { Find-AppWindow $want }
+  if (-not $h) { return @{ ok = $false; found = $false } }
+  $title = Get-Title $h
+  switch ($how) {
+    'min'   { [void][S.W]::ShowWindow($h, 6) }
+    'max'   { [void][S.W]::ShowWindow($h, 3) }
+    'close' { [void][S.W]::PostMessage($h, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero) }
+  }
+  @{ ok = $true; found = $true; window = $title }
+}
+
+function Set-Focus($want) {
+  # Windows only lets the app you last used pull a window forward; a tap of Alt first lifts that lock.
+  $best = Find-AppWindow $want
   if (-not $best) { return @{ ok = $false; found = $false } }
   if ([S.W]::IsIconic($best)) { [void][S.W]::ShowWindow($best, 9) }
   [S.W]::keybd_event(0x12, 0, 0, [IntPtr]::Zero); [S.W]::keybd_event(0x12, 0, 2, [IntPtr]::Zero)
@@ -218,6 +239,7 @@ while ($null -ne ($line = [Console]::In.ReadLine())) {
       'click'  { $r = Invoke-Click ([int]$a[1]) ([int]$a[2]) $a[3] ([int]$a[4]) }
       'shot'   { $r = Save-Shot ($line.Trim().Substring(5)) }
       'focus'  { $r = Set-Focus ($line.Trim().Substring(6)) }
+      'window' { $r = Set-Window $a[1] (($a | Select-Object -Skip 2) -join ' ') }
       'front'  { $h = [S.W]::GetForegroundWindow(); $i = Get-ProcInfo $h; $r = @{ ok = $true; app = $i.name; title = (Get-Title $h); claude = [bool](Test-Claude $i) } }
       'type'   {
         $why = Test-Keyboard ([int]$a[2])

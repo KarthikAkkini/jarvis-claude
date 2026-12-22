@@ -8,6 +8,7 @@
     undo | redo | select all | copy | paste | save
     go to the top | go to the bottom
     press <key>  (enter, tab, escape, ctrl+t, ...) type <text>
+    minimize|maximize|close <app> ("close Brave", "minimize this")
     maximize | restore | snap left|right | switch window | show desktop | take a screenshot | full screen
 
 Anything longer ("go back to the inbox", "type a reply to Anna") goes to Claude Code as usual.
@@ -66,6 +67,7 @@ REPEAT = re.compile(r"^(?:(again|once more|one more time|keep going|keep scrolli
                     r"|((?:a )?(?:little|tiny|bit)(?: bit)? more))$", re.I)
 PRESS = re.compile(r"^(?:press|hit|tap)(?: the)? (.+?)(?: key| button)?$", re.I)
 TYPE = re.compile(r"^type (.+)$", re.I)
+WINDOW = re.compile(r"^(minimi[sz]e|hide|maximi[sz]e|close|quit|exit)(?: the)? (?!(?:this |the )?tab\b)([\w .'&+-]{2,30}?)(?: app| window| browser)?$", re.I)
 NOTCHES_PER_PAGE = 8
 
 
@@ -115,6 +117,14 @@ class Quick:
         for rx, k, browser in KEYS:
             if rx.match(t):
                 return ("key", k, browser)
+        m = WINDOW.match(t)
+        if m:
+            how = {"minimise": "min", "minimize": "min", "hide": "min", "maximise": "max", "maximize": "max"}.get(m.group(1).lower(), "close")
+            name = m.group(2).strip().lower()
+            if "claude" in name:
+                return ("say", "I never touch the Claude app, so please do that one yourself.")
+            if not TASKY.search(name):
+                return ("window", how, name)
         m = PRESS.match(t)
         if m:
             k = key_name(m.group(1))
@@ -132,6 +142,14 @@ class Quick:
 
     def run(self, cmd):
         """Does it. Returns '' when done (nothing to say), a short sentence to say, or None to pass it to Claude."""
+        if cmd[0] == "say":
+            return cmd[1]
+        if cmd[0] == "window":
+            key = cmd[2].replace("google ", "").strip()
+            r = self.eyes.ask("window %s %s" % (cmd[1], key))
+            if r.get("ok"):
+                return ""
+            return None                                      # not found by that name: let Claude look
         front = self.eyes.ask("front")
         if front.get("claude"):
             return "The Claude app is in front, and I never act in it. Switch to the app you want first."

@@ -136,7 +136,7 @@ class Eyes:
                             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
                             encoding="utf-8", creationflags=subprocess.CREATE_NO_WINDOW)
                     self.p.stdin.write(cmd + "\n"); self.p.stdin.flush()
-                    return json.loads(self.p.stdout.readline())
+                    return json.loads(self.p.stdout.readline(), strict=False)   # titles can hold control characters
                 except (OSError, ValueError) as e:
                     err = e; self.p = None
             return {"ok": False, "error": f"screen helper stopped: {err}"}

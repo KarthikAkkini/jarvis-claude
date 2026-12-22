@@ -78,7 +78,7 @@ class Bridge:
                 line = self.out.get(timeout=self.TIMEOUT)
                 if line is None:
                     raise OSError("it exited")
-                return json.loads(line)
+                return json.loads(line, strict=False)
             except queue.Empty:
                 logging.info("bridge: no answer to %s in %d s, restarting it", cmd.split()[0], self.TIMEOUT)
                 try:
@@ -195,6 +195,8 @@ class Jarvis:
                     # Jarvis is talking, but you may talk over it: keep listening, and as soon as about a second
                     # of it is clearly your voice (not Jarvis's own, coming back through the speakers),
                     # Jarvis goes quiet and what you say becomes the next request.
+                    if barge.pop("trim", False) and talk.seg:
+                        talk.seg = talk.seg[-15:]        # keep your words only: drop Jarvis's voice from before them
                     said = talk.add(x, talking)
                     if talk.seg and len(talk.seg) >= 12 and not barge["ok"] and not barge["checking"] and len(talk.seg) - barge["at"] >= 6:
                         barge["checking"], barge["at"] = True, len(talk.seg)
@@ -436,7 +438,7 @@ class Jarvis:
         try:
             sc = self.owner.score(self.ears.embed(audio))
             if sc >= self.owner.limit + BARGE_MARGIN:
-                barge["ok"] = True
+                barge["ok"] = True; barge["trim"] = True
                 if voice is not None:
                     voice.hush()
                 logging.info("barge-in: your voice %.2f, Jarvis stops talking", sc)

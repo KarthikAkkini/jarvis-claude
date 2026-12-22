@@ -53,6 +53,12 @@ class ClaudeBrain:
             self.stopped = True
             subprocess.run(["taskkill", "/T", "/F", "/PID", str(p.pid)], capture_output=True,
                            creationflags=subprocess.CREATE_NO_WINDOW)
+            try:
+                p.wait(timeout=5)
+            except Exception:
+                pass
+            if self.p is p:
+                self.p = None                      # the next request starts a fresh one (same conversation)
             logging.info("claude brain: stopped by voice")
 
     def busy(self):
@@ -107,6 +113,16 @@ class ClaudeBrain:
 
     def reply(self, text, on_sentence, cloud=None):
         """Streams Claude's answer, handing over each finished sentence as soon as it is ready. Returns the full text."""
+        for attempt in (1, 2):
+            try:
+                return self._reply(text, on_sentence)
+            except RuntimeError:
+                if attempt == 2 or self.stopped:
+                    raise
+                logging.info("claude brain: no answer, starting it again and retrying")
+                self.p = None
+
+    def _reply(self, text, on_sentence):
         with self.lock:
             self.start(); p = self.p; self.working = True
             full, buf, final = "", "", None

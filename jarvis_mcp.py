@@ -25,7 +25,7 @@ MAX_ITEMS = 160
 # Enter is just a new line.
 SENDS = {"brave", "chrome", "msedge", "firefox", "opera", "vivaldi", "arc", "whatsapp", "discord", "slack", "teams",
          "ms-teams", "telegram", "signal", "outlook", "olk", "messenger", "skype", "zoom", "instagram"}
-AFTER = {"click": 0.5, "type_text": 0.2, "press_key": 0.5, "scroll": 0.3, "switch_to_app": 0.4, "open_website": 1.8}
+AFTER = {"window": 0.5, "click": 0.5, "type_text": 0.2, "press_key": 0.5, "scroll": 0.3, "switch_to_app": 0.4, "open_website": 1.8}
 screen.LENS_TIME = 0.6     # the lens before each click: long enough to see and cancel, short enough to feel quick
 ITEMS = os.path.join(os.environ.get("TEMP", HERE), "jarvis_items.json")   # the last look's numbers, between requests
 KEYS = ("enter tab escape backspace delete space up down left right home end pageup pagedown ctrl+l ctrl+f ctrl+t "
@@ -58,6 +58,11 @@ TOOLS = [
      "Notepad, File Explorer), starting the app if it isn't open. Use this instead of clicking the taskbar. "
      "Not the Claude app.", "inputSchema": {"type": "object", "properties": {"app": {"type": "string"}},
                                            "required": ["app"]}},
+    {"name": "window", "description": "Minimise, maximise or close an app's window by name (for example Brave, "
+     "Notepad), or 'this' for the window in front. Close works like its X button, so the app can still ask to save. "
+     "Never the Claude app.", "inputSchema": {"type": "object", "properties": {
+        "action": {"type": "string", "enum": ["minimize", "maximize", "close"]}, "app": {"type": "string"}},
+        "required": ["action", "app"]}},
     {"name": "open_website", "description": "Go to a web address in the browser that is in front (Ctrl+L, the "
      "address, Enter). Switch to the browser first.", "inputSchema": {"type": "object", "properties": {
         "url": {"type": "string"}}, "required": ["url"]}},
@@ -217,6 +222,13 @@ class Body:
             return self.switch_to_app(str(a.get("app", "")))
         if name == "open_website":
             return self.open_website(str(a.get("url", "")))
+        if name == "window":
+            app = str(a.get("app", "")).lower().replace("google ", "").replace(" browser", "").strip()
+            if "claude" in app:
+                return "Not allowed: the Claude app stays with Karthik."
+            how = {"minimize": "min", "maximize": "max", "close": "close"}.get(str(a.get("action")), "min")
+            r = self.s.eyes.ask("window %s %s" % (how, app or "this"))
+            return ("%s: %s" % (a.get("action"), r.get("window", ""))) if r.get("ok") else "No open window found for " + app
         if name == "wait":
             time.sleep(max(0.2, min(5.0, float(a.get("seconds") or 2)))); return "Waited."
         raise ValueError("unknown tool " + name)
