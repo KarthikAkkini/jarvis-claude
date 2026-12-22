@@ -23,6 +23,7 @@ MAX_STEPS = 15
 MODEL = "sonnet"            # Claude model for the screen agent ("haiku" is quicker, "opus" more careful)
 SHOT = os.path.join(os.environ.get("TEMP", HERE), "jarvis_screen.png")
 MAX_ITEMS = 160
+WEAK_KINDS = ("pane", "text", "group", "custom")    # only counted when they have a name
 SEND_WIDTH = 1366           # screenshots are scaled down to this width before they are sent
 
 RISKY = re.compile(r"\b(send|post|publish|share|delete|remove|discard|erase|buy|purchase|pay|checkout|check out|order|"
@@ -276,7 +277,19 @@ class Task:
             name = str(a.get("app") or "").lower().strip()
             if "claude" in name:
                 return "not allowed: the Claude app"
-            return str(instant.run("open", instant.ALIAS.get(name, name)))
+            key = name.replace("google ", "").replace(" browser", "").strip()
+            r = self.s.eyes.ask("focus " + key)            # already open: bring its window to the front
+            if r.get("ok"):
+                return "brought to the front: " + str(r.get("window", ""))[:60]
+            if not r.get("found"):
+                said = str(instant.run("open", instant.ALIAS.get(name, name)))
+                for _ in range(10):                          # give it time to start, then bring it forward
+                    time.sleep(0.8)
+                    r = self.s.eyes.ask("focus " + key)
+                    if r.get("ok"):
+                        return "opened and in front: " + str(r.get("window", ""))[:60]
+                return "started (" + said[:60] + "), but its window isn't in front yet"
+            return "found its window but Windows kept it behind; try clicking it in the taskbar"
         if do == "go":
             url = str(a.get("url") or "")
             if not re.match(r"^(https?://)?[\w.-]+\.[a-z]{2,}(/\S*)?$", url, re.I):

@@ -30,10 +30,12 @@ CHAT_FIRST = True        # "Hey Jarvis" starts the call in START_MODE; say "Jarv
 START_MODE = "code"       # "code": straight into Claude Code (it can work on the PC). "chat": a fresh Claude chat first.
                           # Code calls go only to the Code session named in jarvis_session.txt ("Jarvis voice calls");
                           # without that session Jarvis opens a fresh chat instead.
-ONLINE_VOICE = "app"       # "app": online, the Claude app's own voice call (Claude's real voice).
+ONLINE_VOICE = "jarvis"       # "app": online, the Claude app's own voice call (Claude's real voice).
                           # "jarvis": Jarvis talks in its own voice and Claude thinks in the background
                           # (needs Claude Code installed and signed in). "app": the Claude app's own voice call.
                           # Say "switch to Claude Code" during a Jarvis-voice chat for a full Claude app call.
+BARGE_IN = True            # talk over Jarvis and it stops speaking and listens (Jarvis-voice mode)
+BARGE_MARGIN = 0.08        # how much surer than usual the voice check must be while Jarvis is talking
 WAKE_REPLY = "Yes?"        # said in Jarvis's voice as soon as it hears its name, before the Claude call connects ("" for none)
 CONNECT_WAIT = 40         # seconds to wait for a Code call to show up before saying it did not start
 RATE, CHUNK = 16000, 1280
@@ -41,24 +43,52 @@ KEY, CYAN, DIM, GOLD, RED = "#010203", "#38e1ff", "#0e5c73", "#ffb43a", "#ff5548
 
 logging.basicConfig(filename=os.path.join(HERE, "jarvis.log"), level=logging.INFO,
                     format="%(asctime)s %(message)s")
+# A crash in a background thread goes to the log (pythonw has no window to print it in).
+threading.excepthook = lambda a: logging.error("thread %s crashed", a.thread.name if a.thread else "?", exc_info=(a.exc_type, a.exc_value, a.exc_traceback))
 
 
 class Bridge:
     """Talks to claude_bridge.ps1, which finds the buttons in the Claude window."""
+    TIMEOUT = 45                 # a Claude window that stops answering must not freeze Jarvis for good
+
     def __init__(self):
         self.lock = threading.Lock()
+        self.start()
+
+    def start(self):
         self.p = subprocess.Popen(
             ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
              os.path.join(HERE, "claude_bridge.ps1")],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
             text=True, creationflags=subprocess.CREATE_NO_WINDOW)
+        self.out = queue.Queue()
+        threading.Thread(target=self.read, args=(self.p, self.out), daemon=True).start()
+
+    @staticmethod
+    def read(p, out):
+        for line in p.stdout:
+            out.put(line)
+        out.put(None)
 
     def ask(self, cmd):
         with self.lock:
             try:
                 self.p.stdin.write(cmd + "\n"); self.p.stdin.flush()
-                return json.loads(self.p.stdout.readline())
+                line = self.out.get(timeout=self.TIMEOUT)
+                if line is None:
+                    raise OSError("it exited")
+                return json.loads(line)
+            except queue.Empty:
+                logging.info("bridge: no answer to %s in %d s, restarting it", cmd.split()[0], self.TIMEOUT)
+                try:
+                    self.p.kill()
+                except OSError:
+                    pass
+                self.start()
+                return {"ok": False, "error": "The Claude window stopped answering"}
             except (OSError, ValueError) as e:
+                if self.p.poll() is not None:
+                    self.start()
                 return {"ok": False, "error": f"Bridge stopped: {e}"}
 
 
@@ -81,6 +111,7 @@ class Jarvis:
         self.switch, self.switch_to, self.mode = threading.Event(), None, None
         self.bridge = Bridge()
         self.cbrain, self.claude_ok, self.force_app = None, None, None
+        self.voice = None                     # Jarvis's own voice, loaded in the background (load_voice)
         if ONLINE_VOICE == "jarvis" and not dry:
             self.cbrain = brain.ClaudeBrain()     # is Claude Code signed in? checked once, in the background
             threading.Thread(target=self.check_claude, daemon=True).start()
@@ -114,7 +145,8 @@ class Jarvis:
         while True:
             try:
                 if not first:                 # forget the old connection and look for devices again
-                    sd._terminate(); sd._initialize()
+                    with offline.AUDIO:       # never while Jarvis is speaking: that crashed it
+                        sd._terminate(); sd._initialize()
                 self.reopen.clear()
                 why = self.hear(sd, model)
                 logging.info("microphone reopening: %s", why)
@@ -127,6 +159,7 @@ class Jarvis:
         cut, recent = sp.Segmenter(), []
         # Conversation gets its own cutter: whole sentences, until you pause for about 1 s (up to 15 s).
         talk, hush_until = sp.Segmenter(pause=12, longest=190, overlap=0, vad=cut.vad), 0.0
+        barge = {"ok": False, "checking": False, "at": 0}   # you talking over Jarvis (barge-in)
         opened = report = last_real = time.time(); near = 0.0
         blocks, loud, best = 0, 0.0, 0.0
         with sd.InputStream(samplerate=RATE, channels=1, dtype="int16", blocksize=CHUNK,
@@ -155,7 +188,22 @@ class Jarvis:
                 talking = cut.speech(x)
                 phrase = cut.add(x, talking)
                 v = self.voice
-                if (v is not None and v.busy()) or now < hush_until:
+                if self.state == "offline" and BARGE_IN and self.owner and self.ears and (
+                        (v is not None and v.busy()) or now < hush_until or barge["ok"]):
+                    # Jarvis is talking, but you may talk over it: keep listening, and as soon as about a second
+                    # of it is clearly your voice (not Jarvis's own, coming back through the speakers),
+                    # Jarvis goes quiet and what you say becomes the next request.
+                    said = talk.add(x, talking)
+                    if talk.seg and len(talk.seg) >= 12 and not barge["ok"] and not barge["checking"] and len(talk.seg) - barge["at"] >= 6:
+                        barge["checking"], barge["at"] = True, len(talk.seg)
+                        threading.Thread(target=self.barge_check, args=(np.concatenate(talk.seg[-15:]), barge, v), daemon=True).start()
+                    if said is not None:
+                        if not barge["ok"]:
+                            said = None                  # only Jarvis's own voice: drop it
+                        barge.update(ok=False, at=0)
+                    if v is not None and v.busy():
+                        hush_until = now + 0.5
+                elif (v is not None and v.busy()) or now < hush_until:
                     # Jarvis is speaking (or just stopped): the mic is hearing Jarvis, not you. Drop it.
                     if v is not None and v.busy():
                         hush_until = now + 0.5
@@ -231,8 +279,6 @@ class Jarvis:
                             continue
                         if self.screen.busy() and screen.CANCEL.fullmatch(text):
                             self.screen.cancel(); continue          # "stop" while the lens is up: no click
-                        if self.task_hears(text, self.speak):
-                            continue
                         cmd = None if self.ears.switch_for(text) else (instant.parse(text) or screen.parse(text))   # a clear "switch to Code" wins
                         if cmd:                  # "open Photoshop", "move the cursor left": done here at once, no wait for Claude
                             threading.Thread(target=self.do_instant, args=(cmd,), daemon=True).start()
@@ -242,6 +288,13 @@ class Jarvis:
                         if want and want != self.mode and self.state == "live":
                             logging.info("asked to switch to %s", want)
                             self.switch_to = want; self.switch.set()
+                    continue
+                if self.task is not None and self.state in ("idle", "connecting"):
+                    # A screen task is running with no call: your answers ("yes", "stop") go straight to it.
+                    if self.owner.score(self.ears.embed(a)) >= self.owner.limit:
+                        text = self.ears.words(a).strip()
+                        if len(re.sub(r"\W", "", text)) >= 2:
+                            jot.log("offline", "Karthik", text); self.task_hears(text, self.speak)
                     continue
                 if self.state not in ready or self.busy():
                     continue
@@ -274,7 +327,10 @@ class Jarvis:
 
     def control(self):
         if not self.dry and self.bridge.ask("status").get("call"):
-            self.wake.set()                  # started during a call: show the screen for it
+            if ONLINE_VOICE == "jarvis":
+                self.hang_up(); self.state = "idle"   # one voice only: Jarvis (with the Claude Code brain) takes over
+            else:
+                self.wake.set()                  # started during a call: show the screen for it
         while True:
             self.wake.wait(); self.wake.clear(); self.stop_call.clear()
             self.state, self.note = "connecting", ""
@@ -374,6 +430,32 @@ class Jarvis:
         except Exception:
             logging.exception("voice preload")
 
+    def barge_check(self, audio, barge, voice):
+        try:
+            sc = self.owner.score(self.ears.embed(audio))
+            if sc >= self.owner.limit + BARGE_MARGIN:
+                barge["ok"] = True
+                if voice is not None:
+                    voice.hush()
+                logging.info("barge-in: your voice %.2f, Jarvis stops talking", sc)
+        except Exception:
+            logging.exception("barge check")
+        finally:
+            barge["checking"] = False
+
+    def claude_job(self, think, text):
+        """One request to the Claude Code brain: it may look at and work the screen for many steps. You hear
+        each sentence as soon as it's written; say "stop" to end it."""
+        t = time.time()
+        try:
+            full = think.reply(text, self.voice.say)
+            jot.log("online", "Jarvis", full)
+            logging.info("claude brain: answered in %.1f s", time.time() - t)
+        except Exception:
+            logging.exception("claude brain")
+            self.voice.say("Sorry, I couldn't reach Claude just now. Please try again.")
+        self.last_sound = time.time()
+
     def task_hears(self, text, say):
         """Screen tasks (agent.py): answers a question the task asked, stops it, or starts a new one. True if used."""
         t = self.task
@@ -388,6 +470,11 @@ class Jarvis:
             return False                          # "open Chrome", "pause": the instant commands do those at once
         if t is not None:
             say("I'm still on the last task. Say stop to end it."); return True
+        if self.state in ("live", "approval"):
+            # Jarvis takes it from here: the Claude call ends so the two voices don't talk over each other.
+            # Your yes, no and "stop" still reach the task while it runs (check_phrases).
+            self.stop_call.set(); say = self.speak
+            logging.info("screen task: ending the Claude call, Jarvis takes over")
         threading.Thread(target=self.run_task, args=(text, say), daemon=True).start()
         return True
 
@@ -510,6 +597,7 @@ class Jarvis:
                 self.brain = offline.Brain()
             if cloud == "claude":
                 think = self.cbrain; think.reset(); ready = True
+                threading.Thread(target=think.warm, daemon=True).start()   # ready by the time you finish talking
             else:
                 think = self.brain; ready = offline.start_omni() if cloud else offline.start_ollama()
         except Exception:
@@ -525,7 +613,11 @@ class Jarvis:
         while not self.offq.empty():
             self.offq.get_nowait()
         self.last_sound = time.time(); back = False
+        job = [None]                              # the Claude Code job running now (it can take a while)
         while not self.stop_call.is_set():
+            working = job[0] is not None and job[0].is_alive()
+            if working:
+                self.last_sound = time.time()     # a long job is not silence
             if time.time() - self.last_sound > OFFLINE_QUIET and not self.voice.busy():
                 logging.info("offline chat ended: quiet"); break
             try:
@@ -540,6 +632,14 @@ class Jarvis:
                     continue
                 self.last_sound = time.time(); logging.info("offline: heard %d words", len(text.split()))
                 jot.log(side, "Karthik", text)
+                if working:
+                    # You spoke mid-job: the job stops, and whatever you said becomes the new request (Claude
+                    # remembers what it was doing, so "no, the other chat" or "actually open YouTube" just work).
+                    think.stop(); self.voice.hush(); job[0].join(timeout=10)
+                    if screen.CANCEL.fullmatch(text) or offline.BYE.search(text):
+                        self.voice.say("Okay, I've stopped."); continue
+                    logging.info("offline: interrupted, new request")
+                    text = "(Karthik interrupted you while you were working, and said:) " + text
                 if cloud == "claude":
                     want = self.ears.switch_for(text)     # "switch to Claude Code": a full Claude app call
                     if want:
@@ -561,8 +661,6 @@ class Jarvis:
                     self.last_sound = time.time(); continue
                 if self.screen.busy() and screen.CANCEL.fullmatch(text):
                     self.screen.cancel(); continue
-                if cloud == "claude" and self.task_hears(text, self.voice.say):
-                    self.last_sound = time.time(); continue
                 quick = offline.local_answer(text)
                 cmd = None if quick else instant.parse(text)
                 scr = None if quick or cmd else screen.parse(text)
@@ -574,6 +672,8 @@ class Jarvis:
                         self.voice.say(said)
                 elif cmd and (lambda r: not r.startswith("no ") and " 0 window" not in r and (self.voice.say(instant.say_for(cmd, r)) or True))(str(instant.run(*cmd))):
                     logging.info("offline: did %s %s", cmd[0], cmd[1])
+                elif cloud == "claude":
+                    job[0] = threading.Thread(target=self.claude_job, args=(think, text), daemon=True); job[0].start()
                 else:
                     t = time.time(); full = think.reply(text, self.voice.say, cloud=cloud); jot.log(side, "Jarvis", full)
                     logging.info("offline: answered in %.1f s", time.time() - t)

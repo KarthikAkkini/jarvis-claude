@@ -98,6 +98,9 @@ def start_ollama():
     return False
 
 
+# Held while Jarvis's voice plays. Resetting the sound system mid-playback corrupts memory and crashes Jarvis.
+AUDIO = threading.Lock()
+
 class Voice:
     """Speaks sentence by sentence as they arrive, so the first words come out quickly."""
     def __init__(self):
@@ -145,14 +148,14 @@ class Voice:
             try: self.q.get_nowait()
             except queue.Empty: break
 
-    def _play(self):
+    def _play(self):   # AUDIO: the microphone reopen (jarvis.py) never resets sound while this plays
         import sounddevice as sd
         while True:
             text = self.q.get(); self.stop.clear(); self.speaking = True
             try:
                 a = self.audio(text)
                 step = self.rate // 20
-                with sd.OutputStream(samplerate=self.rate, channels=1, dtype="int16") as out:
+                with AUDIO, sd.OutputStream(samplerate=self.rate, channels=1, dtype="int16") as out:
                     for i in range(0, len(a), step):
                         if self.stop.is_set():
                             break

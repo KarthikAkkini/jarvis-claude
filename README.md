@@ -15,10 +15,10 @@ and a **local model** when there's no internet.
    using, shows a glowing lens on it for a moment, then clicks. Move the mouse or press Esc while the lens is up and
    nothing is clicked. "Show numbers" puts a number on everything clickable; then say "click 7". If several things
    share a name, Jarvis numbers just those and asks which one. It never clicks inside the Claude app.
-   **Screen tasks**: "open my Instagram DMs in Brave", "search YouTube for lofi music". Jarvis looks at the screen,
-   picks one step, does it and looks again, up to 15 steps, using Claude (through your Claude Code sign-in) as its
-   eyes. It asks "Should I send it?" before anything that sends, posts, deletes or buys, never types into password
-   boxes or types codes, and "stop" ends the task.
+   **Claude Code is the brain**: say "Jarvis" and ask for anything ("open my Instagram DMs in Brave", bigger
+   jobs too). Jarvis answers in its own voice; Claude Code thinks and works the screen itself through Jarvis's tools
+   (`jarvis_mcp.py`: look, click, type, keys, scroll, switch app, open website), step by step like Freefall. It asks
+   before sending, posting, deleting or buying, never types passwords or codes, and "stop" ends a job at once.
 6. **Reminders, timers and notes**, spoken out loud when due, plus folder shortcuts ("open my downloads folder").
 7. **Offline mode**: no internet? Jarvis talks on its own with a local model through Ollama (qwen2.5:3b) and a natural
    offline voice (Kokoro, `KOKORO_VOICE` in `offline.py`; Piper is the fallback). Say "go back online" to hand back to Claude.
@@ -38,7 +38,8 @@ and a **local model** when there's no internet.
 | `hud.py` | The animated orb (Pillow frames on a per-pixel-alpha layered window) |
 | `offline.py` | Offline brain (Ollama) and voice (Piper) |
 | `instant.py` | Instant app and PC controls |
-| `agent.py` | Screen tasks: the look, decide, act loop with Claude as its eyes, and its safety checks |
+| `jarvis_mcp.py` | Jarvis's eyes and hands as tools for Claude Code (MCP server), with the safety gate |
+| `agent.py` | Screenshot badges and the safety word lists the tools use |
 | `screen.py`, `screen_agent.ps1` | Screen agent: finds things on screen (Windows UI Automation), the click lens and number badges |
 | `jot.py` | Reminders, notes, folders and the shared journal |
 | `speaker.py`, `voice_filter.py`, `voice_setup.py` | Owner voice ID and the voice teaching window |

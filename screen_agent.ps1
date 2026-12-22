@@ -6,6 +6,7 @@
 #   type <base64 text> <jarvis pid>   types the text where the keyboard focus is (never into a password box)
 #   key <name> <jarvis pid>           one key or shortcut from a fixed list (enter, tab, ctrl+l, ...)
 #   scroll <x> <y> <notches>          scrolls at that spot (positive = down)
+#   focus <app or title words>        brings that app's open window to the front (never the Claude app)
 # It never looks into, clicks, types or presses keys in the Claude app: approvals there stay with you.
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
@@ -15,6 +16,11 @@ Add-Type -Namespace S -Name W -MemberDefinition @'
 [DllImport("user32.dll")] public static extern IntPtr GetAncestor(IntPtr h, uint f);
 [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr h);
 [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr h);
+[DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr h, int c);
+[DllImport("user32.dll")] public static extern bool BringWindowToTop(IntPtr h);
+[DllImport("user32.dll")] public static extern void keybd_event(byte vk, byte scan, uint f, IntPtr e);
+public delegate bool EnumProc(IntPtr h, IntPtr l);
+[DllImport("user32.dll")] public static extern bool EnumWindows(EnumProc f, IntPtr l);
 [DllImport("user32.dll")] public static extern int GetWindowTextLength(IntPtr h);
 [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern int GetWindowText(IntPtr h, System.Text.StringBuilder s, int n);
 [DllImport("user32.dll")] public static extern int GetWindowLong(IntPtr h, int i);
@@ -160,13 +166,40 @@ function Test-Keyboard($skip) {
   $null
 }
 
+function Set-Focus($want) {
+  # Windows only lets the app you last used pull a window forward; a tap of Alt first lifts that lock.
+  $want = $want.ToLower().Trim(); $best = $null
+  $wins = New-Object System.Collections.ArrayList
+  [void][S.W]::EnumWindows({ param($h, $l) if ([S.W]::IsWindowVisible($h) -and [S.W]::GetWindowTextLength($h) -gt 0) { [void]$wins.Add($h) }; $true }, [IntPtr]::Zero)
+  foreach ($h in $wins) {                    # top of the stack first: the most recently used window wins
+    if (([S.W]::GetWindowLong($h, -20) -band 0x80) -ne 0) { continue }    # tool windows
+    $info = Get-ProcInfo $h
+    if (Test-Claude $info) { continue }
+    $title = (Get-Title $h).ToLower()
+    if ($info.name.ToLower() -eq $want -or $info.name.ToLower() -like "$want*" -or $title -like "*$want*") { $best = $h; break }
+  }
+  if (-not $best) { return @{ ok = $false; found = $false } }
+  if ([S.W]::IsIconic($best)) { [void][S.W]::ShowWindow($best, 9) }
+  [S.W]::keybd_event(0x12, 0, 0, [IntPtr]::Zero); [S.W]::keybd_event(0x12, 0, 2, [IntPtr]::Zero)
+  [void][S.W]::BringWindowToTop($best); [void][S.W]::SetForegroundWindow($best)
+  Start-Sleep -Milliseconds 300
+  $now = [S.W]::GetForegroundWindow()
+  @{ ok = ($now -eq $best); found = $true; window = (Get-Title $best) }
+}
+
 function Save-Shot($path) {
-  $b = $AE::RootElement.Current.BoundingRectangle
+  $b = $null
+  try { $b = $AE::RootElement.Current.BoundingRectangle } catch {}
+  if (-not $b -or $b.Width -lt 100) {         # UI Automation busy: the primary screen from Windows Forms instead
+    Add-Type -AssemblyName System.Windows.Forms
+    $s = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds; $b = New-Object System.Windows.Rect $s.X, $s.Y, $s.Width, $s.Height
+  }
   $bmp = New-Object System.Drawing.Bitmap ([int]$b.Width), ([int]$b.Height)
   $g = [System.Drawing.Graphics]::FromImage($bmp)
   $g.CopyFromScreen([int]$b.X, [int]$b.Y, 0, 0, $bmp.Size)
   $bmp.Save($path, [System.Drawing.Imaging.ImageFormat]::Png); $g.Dispose(); $bmp.Dispose()
-  $t = Get-Target 0
+  $t = $null
+  try { $t = Get-Target 0 } catch {}         # a busy page can make this fail; the picture itself is what matters
   @{ ok = $true; screen = @([int]$b.X, [int]$b.Y, [int]$b.Width, [int]$b.Height); window = $(if ($t) { Get-Title $t.h } else { '' }); app = $(if ($t) { $t.info.name } else { '' }) }
 }
 
@@ -177,6 +210,7 @@ while ($null -ne ($line = [Console]::In.ReadLine())) {
       'list'   { $r = Get-List ([int]$a[1]) }
       'click'  { $r = Invoke-Click ([int]$a[1]) ([int]$a[2]) $a[3] ([int]$a[4]) }
       'shot'   { $r = Save-Shot ($line.Trim().Substring(5)) }
+      'focus'  { $r = Set-Focus ($line.Trim().Substring(6)) }
       'type'   {
         $why = Test-Keyboard ([int]$a[2])
         if ($why) { $r = @{ ok = $false; refused = $why } }
