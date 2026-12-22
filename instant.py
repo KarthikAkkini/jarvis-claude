@@ -1,15 +1,89 @@
 """Instant commands Jarvis does itself in a blink, without waiting for Claude:
 apps ("open Photoshop", "maximize Claude", "minimize Chrome"), volume, music/video keys,
-screen brightness and locking the screen. Nothing here closes, deletes or types anything."""
+screen brightness, locking the screen, and the mouse ("move the cursor left", "click", "scroll down").
+This is a fixed whitelist: nothing here closes, deletes, types text or runs a command made from speech."""
 import ctypes, ctypes.wintypes as wt, difflib, json, os, re, subprocess, threading
 
 # Misheard names -> the app's Start menu name.
 ALIAS = {"cloud": "claude", "clod": "claude", "claud": "claude", "photo shop": "photoshop",
          "da vinci": "davinci resolve", "davinci": "davinci resolve", "resolve": "davinci resolve",
          "cap cut": "capcut", "git hub": "github", "chrome": "google chrome", "vs code": "visual studio code",
-         "file explorer": "file explorer", "explorer": "file explorer", "gmail": "gmail"}
-WEB = {"gmail": "https://mail.google.com", "youtube": "https://www.youtube.com"}
-VERB = r"(open|launch|maximi[sz]e|minimi[sz]e|bring up|pull up)"
+         "file explorer": "file explorer", "explorer": "file explorer", "gmail": "gmail",
+         "edge": "microsoft edge", "teams": "microsoft teams", "zoom": "zoom workplace", "store": "microsoft store",
+         "app store": "microsoft store", "terminal": "windows powershell", "powershell": "windows powershell",
+         "cmd": "command prompt", "command line": "command prompt", "files": "file explorer", "my files": "file explorer",
+         "file manager": "file explorer", "this pc": "file explorer", "my computer": "file explorer",
+         "sticky notes": "sticky notes (new)", "notes app": "sticky notes (new)", "nvidia": "nvidia app",
+         "security": "windows security", "defender": "windows security", "antivirus": "windows security",
+         "torrent": "qbittorrent", "pdf": "foxit pdf editor", "pdf editor": "foxit pdf editor", "foxit": "foxit pdf editor",
+         "media player": "media player classic", "mpc": "media player classic", "snip": "snipping tool",
+         "snipping": "snipping tool", "screen snip": "snipping tool", "vscode": "visual studio code", "code": "visual studio code",
+         "visual studio code": "visual studio code", "ms word": "word", "microsoft word": "word", "ms excel": "excel",
+         "microsoft excel": "excel", "power point": "powerpoint", "one note": "onenote", "one drive": "onedrive",
+         "photos app": "photos", "pictures": "photos", "gallery": "photos", "registry": "registry editor",
+         "power director": "powerdirector for acer", "photo director": "photodirector for acer", "nitro sense": "nitrosense",
+         "copilot": "copilot", "co pilot": "copilot", "chat gpt app": "chatgpt", "cap cut": "capcut",
+         "da vinci resolve": "davinci resolve", "davinci resolve": "davinci resolve", "blackmagic": "davinci resolve",
+         "brave browser": "brave", "google drive": "google drive", "drive app": "google drive", "music": "muse",
+         "omni route": "omniroute", "olama": "ollama", "o llama": "ollama", "win rar": "winrar", "rar": "winrar",
+         "magnify": "magnifier", "keyboard": "on-screen keyboard", "on screen keyboard": "on-screen keyboard",
+         "task scheduler": "task scheduler", "event viewer": "event viewer", "xbox app": "xbox", "game bar": "xbox"}
+# Windows' own small apps that aren't in the Start list on every PC, opened directly.
+SYSTEM = {"calculator": "calc.exe", "calc": "calc.exe", "paint": "mspaint.exe", "camera": "microsoft.windows.camera:",
+          "clock": "ms-clock:", "alarms": "ms-clock:", "timer app": "ms-clock:", "maps app": "bingmaps:",
+          "task manager": "taskmgr.exe", "control panel": "control.exe", "notepad": "notepad.exe",
+          "recycle bin": "shell:RecycleBinFolder", "downloads": "shell:Downloads", "documents": "shell:Personal",
+          "desktop folder": "shell:Desktop", "pictures folder": "shell:My Pictures", "videos folder": "shell:My Video",
+          "music folder": "shell:My Music", "startup folder": "shell:Startup", "clipboard": "ms-settings:clipboard",
+          "emoji": "ms-settings:", "device manager": "devmgmt.msc", "disk management": "diskmgmt.msc",
+          "system info": "msinfo32.exe", "character map": "charmap.exe", "on screen keyboard": "osk.exe"}
+WEB = {"gmail": "https://mail.google.com", "youtube": "https://www.youtube.com",
+       "instagram": "https://www.instagram.com", "insta": "https://www.instagram.com",
+       "instagram dms": "https://www.instagram.com/direct/inbox/", "instagram messages": "https://www.instagram.com/direct/inbox/",
+       "instagram dm": "https://www.instagram.com/direct/inbox/", "instagram inbox": "https://www.instagram.com/direct/inbox/",
+       "instagram reels": "https://www.instagram.com/reels/", "facebook": "https://www.facebook.com",
+       "messenger": "https://www.messenger.com", "whatsapp": "https://web.whatsapp.com", "whatsapp web": "https://web.whatsapp.com",
+       "twitter": "https://x.com", "x": "https://x.com", "linkedin": "https://www.linkedin.com",
+       "linkedin jobs": "https://www.linkedin.com/jobs/", "github": "https://github.com", "chatgpt": "https://chatgpt.com",
+       "chat gpt": "https://chatgpt.com", "claude website": "https://claude.ai", "claude ai": "https://claude.ai",
+       "gemini": "https://gemini.google.com", "perplexity": "https://www.perplexity.ai", "netflix": "https://www.netflix.com",
+       "prime video": "https://www.primevideo.com", "amazon prime": "https://www.primevideo.com", "amazon": "https://www.amazon.com",
+       "google": "https://www.google.com", "google maps": "https://maps.google.com", "maps": "https://maps.google.com",
+       "google docs": "https://docs.google.com", "docs": "https://docs.google.com", "google sheets": "https://sheets.google.com",
+       "sheets": "https://sheets.google.com", "google slides": "https://slides.google.com", "google calendar": "https://calendar.google.com",
+       "google photos": "https://photos.google.com", "google translate": "https://translate.google.com",
+       "translate": "https://translate.google.com", "youtube studio": "https://studio.youtube.com",
+       "youtube music": "https://music.youtube.com", "reddit": "https://www.reddit.com", "pinterest": "https://www.pinterest.com",
+       "spotify": "https://open.spotify.com", "discord": "https://discord.com/app", "notion": "https://www.notion.so",
+       "canva": "https://www.canva.com", "figma": "https://www.figma.com", "wikipedia": "https://www.wikipedia.org",
+       "weather": "https://www.google.com/search?q=weather", "news website": "https://news.google.com",
+       "google news": "https://news.google.com", "tiktok": "https://www.tiktok.com", "snapchat": "https://web.snapchat.com",
+       "telegram": "https://web.telegram.org", "higgsfield": "https://higgsfield.ai", "indeed": "https://www.indeed.com",
+       "seek": "https://www.seek.co.nz", "trade me": "https://www.trademe.co.nz", "speed test": "https://fast.com"}
+# "Bluetooth settings", "open the wifi settings", "night light": straight to that page of Windows Settings.
+SETTINGS = {"wifi": "network-wifi", "wi-fi": "network-wifi", "wi fi": "network-wifi", "internet": "network-status",
+            "network": "network-status", "bluetooth": "bluetooth", "devices": "bluetooth", "display": "display",
+            "screen": "display", "resolution": "display", "brightness": "display", "night light": "nightlight",
+            "sound": "sound", "audio": "sound", "volume": "sound", "microphone": "sound", "notifications": "notifications",
+            "focus": "quiethours", "do not disturb": "quiethours", "power": "powersleep", "sleep": "powersleep",
+            "battery": "batterysaver", "storage": "storagesense", "apps": "appsfeatures", "installed apps": "appsfeatures",
+            "default apps": "defaultapps", "startup apps": "startupapps", "mouse": "mousetouchpad", "touchpad": "devices-touchpad",
+            "keyboard": "typing", "typing": "typing", "printer": "printers", "printers": "printers", "privacy": "privacy",
+            "camera": "privacy-webcam", "mic privacy": "privacy-microphone", "windows update": "windowsupdate",
+            "update": "windowsupdate", "updates": "windowsupdate", "background": "personalization-background",
+            "wallpaper": "personalization-background", "personalization": "personalization", "themes": "themes",
+            "colors": "colors", "dark mode": "colors", "light mode": "colors", "lock screen": "lockscreen",
+            "taskbar": "taskbar", "start menu": "personalization-start", "date and time": "dateandtime", "time": "dateandtime",
+            "language": "regionlanguage", "region": "regionlanguage", "vpn": "network-vpn", "hotspot": "network-mobilehotspot",
+            "airplane mode": "network-airplanemode", "flight mode": "network-airplanemode", "accounts": "yourinfo",
+            "account": "yourinfo", "sign in": "signinoptions", "password": "signinoptions", "multitasking": "multitasking",
+            "about": "about", "system": "about", "clipboard": "clipboard", "accessibility": "easeofaccess",
+            "gaming": "gaming-gamebar", "game mode": "gaming-gamemode", "proxy": "network-proxy", "ethernet": "network-ethernet",
+            "location": "privacy-location", "backup": "backup", "recovery": "recovery", "activation": "activation",
+            "mobile": "mobile-devices", "phone": "mobile-devices", "speech": "speech", "voice typing": "speech"}
+SETTINGS_RX = re.compile(r"^(?:open|show|go to|take me to|launch|bring up)?\s*(?:the |my |windows )?(?:(?P<a>[a-z -]{2,22}?) settings?|settings? (?:for|of) (?:the |my )?(?P<b>[a-z -]{2,22})|(?P<c>night light|dark mode|light mode|airplane mode|flight mode|windows update|do not disturb))$", re.I)
+BROWSER_APPS = {"brave": "brave", "chrome": "chrome", "google chrome": "chrome", "edge": "msedge", "microsoft edge": "msedge", "firefox": "firefox"}
+VERB = r"(open|launch|start|run|fire up|switch to|go to|show me|take me to|maximi[sz]e|minimi[sz]e|bring up|pull up)"
 CMD = re.compile(r"\b" + VERB + r"\s+(?:the\s+|my\s+|up\s+)?([a-z][a-z0-9 .+'-]{1,28}?)(?:\s+(?:app|application|window))?\s*(?:please|now|for me)?\s*[.?!,]?\s*$", re.I)
 
 _apps, _lock = None, threading.Lock()
@@ -37,8 +111,46 @@ DOWN = r"(dim|down|lower|quieter|softer|dimmer|darker|decrease|reduce|less)"
 NUM = re.compile(r"\b(\d{1,3})\s*(%|percent)?")
 
 
+MOUSE_WORD = r"(cursor|mouse|pointer|arrow)"
+SPOTS = {"centre": (0.5, 0.5), "center": (0.5, 0.5), "middle": (0.5, 0.5), "top left": (0.05, 0.05),
+         "top right": (0.95, 0.05), "bottom left": (0.05, 0.92), "bottom right": (0.95, 0.92),
+         "top": (0.5, 0.05), "bottom": (0.5, 0.92), "left": (0.05, 0.5), "right": (0.95, 0.5)}
+
+
+def mouse(t):
+    """('ctl', action, value) for the mouse, else None. Moves are in pixels; value for a spot is its name."""
+    t = re.sub(r"\b(please|now|for me|the|my)\b", " ", t.lower().strip(" .!?,"))
+    t = re.sub(r"\s+", " ", t).strip()
+    size = 60 if re.search(r"\b(a bit|a little|little|slightly|bit)\b", t) else \
+        500 if re.search(r"\b(a lot|far|way|lot)\b", t) else 200
+    n = re.search(r"\b(\d{1,4})\s*(px|pixels?)?\b", t)
+    if n:
+        size = min(2000, int(n.group(1)))
+    if re.fullmatch(r"(do a |do )?double[ -]?click( (it|here|there|that|on it|mouse))?", t):
+        return "ctl", "dclick", None
+    if re.fullmatch(r"(do a |do )?right[ -]?click( (it|here|there|that|on it|mouse))?", t):
+        return "ctl", "rclick", None
+    if re.fullmatch(r"(do a |do )?(left[ -]?)?click( (it|here|there|that|on it|mouse))?|press (mouse|click)", t):
+        return "ctl", "click", None
+    m = re.fullmatch(r"scroll (up|down)( .*)?|scroll", t)
+    if m:
+        return "ctl", "scroll_" + (m.group(1) or "down"), 15 if size >= 500 else 3 if size <= 60 else 6
+    if re.search(r"\b" + MOUSE_WORD + r"\b", t) and re.search(r"\b(move|put|take|bring|go|send|shift|place)\b|^" + MOUSE_WORD, t):
+        for spot in sorted(SPOTS, key=len, reverse=True):
+            if re.search(r"\b(to|in|at|into) (\w+ )?" + spot + r"\b", t) and not (spot in ("left", "right", "top", "bottom")
+                                                                         and not re.search(r"\b(edge|side|corner)\b", t)):
+                return "ctl", "spot", spot
+        for d in ("left", "right", "up", "down"):
+            if re.search(r"\b" + d + r"\b", t):
+                return "ctl", "move_" + d, size
+    return None
+
+
 def controls(t):
-    """('ctl', action, value) for volume / media / brightness / lock, else None."""
+    """('ctl', action, value) for volume / media / brightness / lock / mouse, else None."""
+    mo = mouse(t)
+    if mo:
+        return mo
     t = t.lower().strip(" .!?,")
     t = re.sub(r"\b(please|now|for me|a bit|a little|little)\b", "", t).strip()
     t = re.sub(r"\s+", " ", t)
@@ -48,10 +160,14 @@ def controls(t):
         return "ctl", "mute", None
     if re.fullmatch(r"(play|pause|resume|stop)( the)?( music| song| video| track| it| playback)?", t):
         return "ctl", "playpause", None
-    if re.fullmatch(r"(next|skip)( the)?( song| track| video| one)?|skip (this|it)( song| track)?|play (the )?next( song| track)?", t):
+    if re.fullmatch(r"(next|skip)( the)?( song| track| video| one)?|skip (this|it)( song| track)?|play (the )?next( song| track| video)?", t):
         return "ctl", "next", None
-    if re.fullmatch(r"(previous|last|go back a)( song| track| video| one)?|play (the )?(previous|last)( song| track)?", t):
+    if re.fullmatch(r"(previous|last|go back a)( song| track| video| one)?|play (the )?(previous|last)( song| track| video)?", t):
         return "ctl", "prev", None
+    # Looser: "play the whole video", "pause this video", "resume the movie", "stop the music"
+    if re.fullmatch(r"(play|pause|resume|stop|continue|unpause)\b[\w ]{0,30}\b(music|song|video|track|movie|it|playback|youtube)", t) \
+            and not re.search(r"\b(next|previous|last)\b", t):
+        return "ctl", "playpause", None
     for what, words in (("bright", r"(brightness|screen|display)"), ("vol", r"(volume|sound|audio|music)")):
         if not re.search(r"\b" + words + r"\b", t) and not (what == "bright" and re.search(r"\b(brighter|dimmer|darker)\b", t)) \
                 and not (what == "vol" and re.fullmatch(r"(turn it |make it )?(louder|quieter|softer)", t)):
@@ -72,18 +188,46 @@ def controls(t):
 def parse(text):
     """A short command as a tuple for run(), else None. Long sentences are left to Claude."""
     t = re.sub(r"^\W*(hey\s+)?(jarvis|jarvi|jervis|javis)\W*", "", text.strip(), flags=re.I)
+    if len(t.split()) <= 10 and mouse(t):     # "move the cursor to the top right corner" runs a little longer
+        return mouse(t)
     if len(t.split()) > 7:
         return None
     c = controls(t)
     if c:
         return c
+    m = SETTINGS_RX.match(t.strip(" .!?,"))
+    if m:
+        page = (m.group("a") or m.group("b") or m.group("c") or "").lower().strip()
+        if not page or page in ("the", "my", "windows", "system settings"):
+            return "open", "settings"
+        if page in SETTINGS:
+            return "settings", SETTINGS[page]
     m = CMD.search(t)
     if not m:
         return None
     verb = m.group(1).lower()
     kind = "max" if verb.startswith("maxim") else "min" if verb.startswith("minim") else "open"
-    name = m.group(2).lower().strip(" .'")
+    name = re.sub(r"^(?:my|the|up)\s+", "", m.group(2).lower().strip(" .'"))
     return kind, ALIAS.get(name, name)
+
+
+def browser_exe(name):
+    """The browser's program file (Brave isn't registered by its short name, so look where browsers install)."""
+    import winreg
+    for root in (winreg.HKEY_CURRENT_USER, winreg.HKEY_LOCAL_MACHINE):
+        try:
+            with winreg.OpenKey(root, r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\%s.exe" % name) as k:
+                p = winreg.QueryValue(k, None)
+                if p and os.path.exists(p.strip('"')):
+                    return p.strip('"')
+        except OSError:
+            pass
+    sub = {"brave": r"BraveSoftware\Brave-Browser\Application\brave.exe", "chrome": r"Google\Chrome\Application\chrome.exe",
+           "msedge": r"Microsoft\Edge\Application\msedge.exe", "firefox": r"Mozilla Firefox\firefox.exe"}.get(name)
+    for base in (os.environ.get("ProgramFiles", ""), os.environ.get("ProgramFiles(x86)", ""), os.environ.get("LOCALAPPDATA", "")):
+        if sub and base and os.path.exists(os.path.join(base, sub)):
+            return os.path.join(base, sub)
+    return None
 
 
 def find(name):
@@ -132,7 +276,39 @@ def _brightness(value=None, delta=0):
     return out.stdout.strip() or ("failed: " + out.stderr.strip()[:80])
 
 
+class _PT(ctypes.Structure):
+    _fields_ = [("x", ctypes.c_long), ("y", ctypes.c_long)]
+
+
+def cursor():
+    p = _PT(); user32.GetCursorPos(ctypes.byref(p)); return p.x, p.y
+
+
+def _mouse(action, value):
+    """Moves, clicks or scrolls the mouse. Only these few actions exist."""
+    w, h = user32.GetSystemMetrics(0), user32.GetSystemMetrics(1)
+    x, y = cursor()
+    if action == "spot":
+        fx, fy = SPOTS[value]; x, y = int(w * fx), int(h * fy)
+    elif action.startswith("move_"):
+        dx, dy = {"left": (-1, 0), "right": (1, 0), "up": (0, -1), "down": (0, 1)}[action[5:]]
+        x, y = max(0, min(w - 1, x + dx * value)), max(0, min(h - 1, y + dy * value))
+    if action == "spot" or action.startswith("move_"):
+        user32.SetCursorPos(x, y); return "cursor at %d,%d" % cursor()
+    if action in ("click", "dclick", "rclick"):
+        down, up = (0x0008, 0x0010) if action == "rclick" else (0x0002, 0x0004)
+        for _ in range(2 if action == "dclick" else 1):
+            user32.mouse_event(down, 0, 0, 0, 0); user32.mouse_event(up, 0, 0, 0, 0)
+        return "%s at %d,%d" % (action, x, y)
+    if action in ("scroll_up", "scroll_down"):
+        user32.mouse_event(0x0800, 0, 0, (120 if action == "scroll_up" else -120) * value, 0)
+        return "%s %d" % (action, value)
+    return "no such mouse action " + action
+
+
 def control(action, value):
+    if action in ("spot", "click", "dclick", "rclick", "scroll_up", "scroll_down") or action.startswith("move_"):
+        return _mouse(action, value)
     if action == "lock":
         user32.LockWorkStation(); return "locked the screen"
     if action in ("mute", "next", "prev", "playpause"):
@@ -159,6 +335,8 @@ def say_for(cmd, result):
         return ("Volume" if a.startswith("vol") else "Brightness") + f" at {v} percent."
     if result.startswith("brightness failed"):
         return "I couldn't change the brightness on this screen."
+    if a.startswith("move_") or a in ("spot", "click", "dclick", "rclick") or a.startswith("scroll"):
+        return ""                              # the pointer moving is answer enough
     return {"mute": "Okay.", "next": "", "prev": "", "playpause": ""}.get(a, "Done.")
 
 
@@ -166,8 +344,25 @@ def run(kind, name, value=None):
     """Does it. Returns a short note for the log."""
     if kind == "ctl":
         return control(name, value)
-    if kind == "open" and name in WEB:
-        os.startfile(WEB[name]); return "opened " + WEB[name]
+    if kind == "settings":
+        os.startfile("ms-settings:" + name); return "opened settings " + name
+    if kind == "open":
+        site, browser = name, None
+        m = re.match(r"^(.+?) (?:in|on|with|using) (brave|chrome|google chrome|edge|microsoft edge|firefox)$", name)
+        if m:
+            site, browser = m.group(1), BROWSER_APPS[m.group(2)]
+        site = re.sub(r"\.com$", "", site)
+        if site in WEB:
+            exe = browser_exe(browser) if browser else None
+            if exe:                           # "open my Instagram DMs in Brave": that browser, that page
+                subprocess.Popen([exe, WEB[site]], creationflags=subprocess.CREATE_NO_WINDOW)
+            else:
+                os.startfile(WEB[site])
+            return "opened " + WEB[site]
+        if browser:
+            return f"no app called {name}"     # a page Jarvis doesn't know: Claude Code finds it
+        if name in SYSTEM and not find(name)[0]:
+            os.startfile(SYSTEM[name]); return "opened " + name
     app, appid = find(name)
     # The word to look for in window titles: the app's own name, not "Adobe", "Google" or a year.
     words = [w for w in (app or name).split() if not w.isdigit() and w not in ("adobe", "google", "microsoft", "for", "acer")]

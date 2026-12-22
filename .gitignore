@@ -14,3 +14,7 @@ force_offline
 models/
 __pycache__/
 *.pyc
+omniroute_key.txt
+force_backup
+jarvis_mcp.json
+jarvis_mcp.log

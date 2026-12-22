@@ -18,25 +18,59 @@ PC_TASK = re.compile(
     r"(edit|cut|trim|render|export) (the |my |this )?(video|clip|reel|poster|photo)|(this|that|the) (file|folder))\b", re.I)
 
 
-class Segmenter:
-    """Cuts the microphone stream into short stretches of speech."""
-    def __init__(self):
-        from openwakeword.vad import VAD
-        self.vad, self.pre, self.seg, self.quiet = VAD(), [], [], 0
+TALK_MODEL = "small.en"      # what you say is heard with this Whisper model ("base" is quicker but mishears more)
 
-    def add(self, x):
-        talking = float(self.vad.predict(x, frame_size=640)) > 0.4
+
+def addressed(text, strict=False):
+    """Is this phrase spoken to Jarvis? The name has to open it (after "hey", "ok", "hi", "yo"), close it,
+    or be most of a very short phrase. "Tell Claude about my Jarvis project" does not count.
+    strict: the name must open the phrase (for the wake-word model's short clips, which can cut a sentence off)."""
+    w = re.findall(r"[a-z']+", text.lower())
+    if not w:
+        return False
+    hit = [i for i, x in enumerate(w) if NAME.fullmatch(x)]
+    if not hit:
+        return False
+    i = hit[0]
+    lead = w[:i]
+    return (all(x in ("hey", "ok", "okay", "hi", "hello", "yo", "oh", "um", "uh", "so") for x in lead) and len(lead) <= 2) \
+        or (not strict and (hit[-1] >= len(w) - 1 or len(w) <= 3))
+
+
+class Segmenter:
+    """Cuts the microphone stream into stretches of speech (one block = 80 ms).
+
+    For the wake word (default): a 0.4 s pause ends a phrase, and long talk is checked in overlapping 3.5 s pieces.
+    For conversation (Segmenter(pause=12, longest=190, overlap=0)): a phrase lasts until you pause for about 1 s,
+    up to 15 s, so a whole sentence arrives in one piece instead of chopped up."""
+    def __init__(self, pause=5, longest=44, overlap=14, vad=None):
+        if vad is None:
+            from openwakeword.vad import VAD
+            vad = VAD()
+        self.vad, self.pre, self.seg, self.quiet = vad, [], [], 0
+        self.pause, self.longest, self.overlap = pause, longest, overlap
+
+    def speech(self, x):
+        return float(self.vad.predict(x, frame_size=640)) > 0.4
+
+    def reset(self):
+        self.pre, self.seg, self.quiet = [], [], 0
+
+    def add(self, x, talking=None):
+        if talking is None:
+            talking = self.speech(x)
         if not self.seg:
             self.pre = (self.pre + [x])[-5:]
             if talking:
                 self.seg, self.quiet = list(self.pre), 0
             return None
         self.seg.append(x); self.quiet = 0 if talking else self.quiet + 1
-        if self.quiet >= 5:                              # 0.4 s pause: the phrase is over
+        if self.quiet >= self.pause:                     # a pause: the phrase is over
             out, self.seg, self.pre = self.seg, [], []
             return np.concatenate(out) if len(out) >= 10 else None
-        if len(self.seg) >= 44:                          # long talking: check it in overlapping pieces
-            out, self.seg = self.seg, self.seg[-14:]
+        if len(self.seg) >= self.longest:                # long talking: hand it over (in overlapping pieces if asked)
+            out = self.seg
+            self.seg = self.seg[-self.overlap:] if self.overlap else []
             return np.concatenate(out)
         return None
 
@@ -47,21 +81,35 @@ class Ears:
         from faster_whisper import WhisperModel
         self.ex = so.SpeakerEmbeddingExtractor(so.SpeakerEmbeddingExtractorConfig(
             model=os.path.join(HERE, "models", "voice_model.onnx"), num_threads=2))
-        path = glob.glob(os.path.expanduser("~/.cache/huggingface/hub/models--Systran--faster-whisper-base/snapshots/*/model.bin"))[0]
-        self.whisper = WhisperModel(os.path.dirname(path), device="cpu", compute_type="int8", cpu_threads=4)
+        def local(name):
+            p = glob.glob(os.path.expanduser(f"~/.cache/huggingface/hub/models--Systran--faster-whisper-{name}/snapshots/*/model.bin"))
+            return os.path.dirname(p[0]) if p else None
+        # Two ears: "base" is quick, for spotting "Jarvis"; "small.en" understands far better, for what you actually say.
+        self.whisper = WhisperModel(local("base"), device="cpu", compute_type="int8", cpu_threads=4)
+        talk = local(TALK_MODEL)
+        if not talk:
+            try:
+                from huggingface_hub import snapshot_download
+                talk = snapshot_download("Systran/faster-whisper-" + TALK_MODEL)   # once, about 480 MB
+            except Exception:
+                talk = None
+        self.talker = WhisperModel(talk, device="cpu", compute_type="int8", cpu_threads=8) if talk else self.whisper
 
     def embed(self, audio):
         s = self.ex.create_stream(); s.accept_waveform(RATE, np.asarray(audio, np.float32) / 32768); s.input_finished()
         v = np.array(self.ex.compute(s)); return v / (np.linalg.norm(v) + 1e-9)
 
     def says_jarvis(self, audio):
-        return bool(NAME.search(self.words(audio)))
+        """True only if you are talking TO Jarvis ("Jarvis, ...", "Hey Jarvis", "... thanks Jarvis"),
+        not just mentioning it ("my Jarvis project is ...")."""
+        return addressed(self.words(audio, fast=True))
 
-    def words(self, audio, hotwords="Jarvis"):
+    def words(self, audio, hotwords="Jarvis", fast=False):
         a = np.asarray(audio, np.float32); a = a / max(np.abs(a).max(), 1) * 0.5
-        seg, _ = self.whisper.transcribe(a, language="en", beam_size=1, without_timestamps=True,
-                                         condition_on_previous_text=False, hotwords=hotwords)
-        return " ".join(s.text for s in seg if s.no_speech_prob < 0.8)
+        model = self.whisper if fast else self.talker
+        seg, _ = model.transcribe(a, language="en", beam_size=1 if fast else 3, without_timestamps=True,
+                                  condition_on_previous_text=False, hotwords=hotwords)
+        return " ".join(s.text for s in seg if s.no_speech_prob < 0.8).strip()
 
     def asks_to_switch(self, audio, mode=None):
         """'code' for "switch to Code", "open Claude Code"; 'chat' for "go back to chat"; else None.
