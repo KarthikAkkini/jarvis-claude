@@ -6,6 +6,7 @@
 #   type <base64 text> <jarvis pid>   types the text where the keyboard focus is (never into a password box)
 #   key <name> <jarvis pid>           one key or shortcut from a fixed list (enter, tab, ctrl+l, ...)
 #   scroll <x> <y> <notches>          scrolls at that spot (positive = down)
+#   front                 the app and title of the window in front (quick)
 #   focus <app or title words>        brings that app's open window to the front (never the Claude app)
 # It never looks into, clicks, types or presses keys in the Claude app: approvals there stay with you.
 $ErrorActionPreference = 'Stop'
@@ -65,7 +66,13 @@ $keymap = @{ enter = 0x0D; tab = 0x09; escape = 0x1B; esc = 0x1B; backspace = 0x
   up = 0x26; down = 0x28; left = 0x25; right = 0x27; home = 0x24; end = 0x23; pageup = 0x21; pagedown = 0x22 }
 $combos = @{ 'ctrl+l' = @(0x11, 0x4C); 'ctrl+f' = @(0x11, 0x46); 'ctrl+t' = @(0x11, 0x54); 'ctrl+a' = @(0x11, 0x41)
   'ctrl+c' = @(0x11, 0x43); 'ctrl+v' = @(0x11, 0x56); 'ctrl+z' = @(0x11, 0x5A); 'alt+left' = @(0x12, 0x25); 'alt+right' = @(0x12, 0x27)
-  'ctrl+tab' = @(0x11, 0x09); 'ctrl+shift+tab' = @(0x11, 0x10, 0x09); 'shift+enter' = @(0x10, 0x0D); 'f5' = @(0x74) }
+  'ctrl+tab' = @(0x11, 0x09); 'ctrl+shift+tab' = @(0x11, 0x10, 0x09); 'shift+enter' = @(0x10, 0x0D); 'f5' = @(0x74)
+  # instant voice commands (quick.py): tabs, zoom, redo, top and bottom, windows
+  'ctrl+w' = @(0x11, 0x57); 'ctrl+shift+t' = @(0x11, 0x10, 0x54); 'ctrl+plus' = @(0x11, 0xBB); 'ctrl+minus' = @(0x11, 0xBD)
+  'ctrl+0' = @(0x11, 0x30); 'ctrl+y' = @(0x11, 0x59); 'ctrl+home' = @(0x11, 0x24); 'ctrl+end' = @(0x11, 0x23)
+  'ctrl+s' = @(0x11, 0x53); 'alt+tab' = @(0x12, 0x09); 'win+up' = @(0x5B, 0x26); 'win+down' = @(0x5B, 0x28)
+  'win+left' = @(0x5B, 0x25); 'win+right' = @(0x5B, 0x27); 'win+d' = @(0x5B, 0x44); 'win+printscreen' = @(0x5B, 0x2C)
+  'f11' = @(0x7A) }
 $AE = [System.Windows.Automation.AutomationElement]
 $CT = [System.Windows.Automation.ControlType]
 $kinds = @{ }
@@ -211,6 +218,7 @@ while ($null -ne ($line = [Console]::In.ReadLine())) {
       'click'  { $r = Invoke-Click ([int]$a[1]) ([int]$a[2]) $a[3] ([int]$a[4]) }
       'shot'   { $r = Save-Shot ($line.Trim().Substring(5)) }
       'focus'  { $r = Set-Focus ($line.Trim().Substring(6)) }
+      'front'  { $h = [S.W]::GetForegroundWindow(); $i = Get-ProcInfo $h; $r = @{ ok = $true; app = $i.name; title = (Get-Title $h); claude = [bool](Test-Claude $i) } }
       'type'   {
         $why = Test-Keyboard ([int]$a[2])
         if ($why) { $r = @{ ok = $false; refused = $why } }

@@ -15,6 +15,7 @@ import offline
 import jot
 import screen
 import agent
+import quick as quickcmd
 import brain
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -123,7 +124,8 @@ class Jarvis:
         self.c.bind("<Button-3>", lambda e: self.quit())
         self.size = None
         self.screen = screen.Agent(r)         # "click Save", "show numbers": the screen agent (screen.py)
-        self.task, self.answers = None, queue.Queue()   # a step-by-step screen task (agent.py) and your spoken yes/no
+        self.task, self.answers = None, queue.Queue()
+        self.qk = quickcmd.Quick(self.screen.eyes)      # "next tab", "zoom in", "again": instant, no AI (quick.py)   # a step-by-step screen task (agent.py) and your spoken yes/no
         threading.Thread(target=self.listen, daemon=True).start()
         threading.Thread(target=self.control, daemon=True).start()
         self.draw()
@@ -661,6 +663,14 @@ class Jarvis:
                     self.last_sound = time.time(); continue
                 if self.screen.busy() and screen.CANCEL.fullmatch(text):
                     self.screen.cancel(); continue
+                qc = self.qk.parse(text)
+                if qc:
+                    said = self.qk.run(qc)
+                    if said is not None:                  # done at once; None = it needs Claude after all
+                        logging.info("offline: instant %s", qc[0])
+                        if said:
+                            self.voice.say(said)
+                        self.last_sound = time.time(); continue
                 quick = offline.local_answer(text)
                 cmd = None if quick else instant.parse(text)
                 scr = None if quick or cmd else screen.parse(text)

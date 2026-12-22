@@ -19,6 +19,9 @@ and a **local model** when there's no internet.
    jobs too). Jarvis answers in its own voice; Claude Code thinks and works the screen itself through Jarvis's tools
    (`jarvis_mcp.py`: look, click, type, keys, scroll, switch app, open website), step by step like Freefall. It asks
    before sending, posting, deleting or buying, never types passwords or codes, and "stop" ends a job at once.
+   **Instant commands** (no AI, under half a second, like Freefall's): "scroll down", "a little more", "again",
+   "next tab", "new tab", "go back", "reload", "zoom in", "undo", "copy", "paste", "maximize", "show desktop",
+   "take a screenshot", "press ctrl t", "type hello". Anything longer goes to Claude Code (`quick.py`).
 6. **Reminders, timers and notes**, spoken out loud when due, plus folder shortcuts ("open my downloads folder").
 7. **Offline mode**: no internet? Jarvis talks on its own with a local model through Ollama (qwen2.5:3b) and a natural
    offline voice (Kokoro, `KOKORO_VOICE` in `offline.py`; Piper is the fallback). Say "go back online" to hand back to Claude.
@@ -38,6 +41,7 @@ and a **local model** when there's no internet.
 | `hud.py` | The animated orb (Pillow frames on a per-pixel-alpha layered window) |
 | `offline.py` | Offline brain (Ollama) and voice (Piper) |
 | `instant.py` | Instant app and PC controls |
+| `quick.py` | Instant screen commands matched before any AI call |
 | `jarvis_mcp.py` | Jarvis's eyes and hands as tools for Claude Code (MCP server), with the safety gate |
 | `agent.py` | Screenshot badges and the safety word lists the tools use |
 | `screen.py`, `screen_agent.ps1` | Screen agent: finds things on screen (Windows UI Automation), the click lens and number badges |
