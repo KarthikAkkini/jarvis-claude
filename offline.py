@@ -101,6 +101,51 @@ def start_ollama():
 # Held while Jarvis's voice plays. Resetting the sound system mid-playback corrupts memory and crashes Jarvis.
 AUDIO = threading.Lock()
 
+_ONES = "zero one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen seventeen eighteen nineteen".split()
+_TENS = "_ _ twenty thirty forty fifty sixty seventy eighty ninety".split()
+_ORD = {"one": "first", "two": "second", "three": "third", "five": "fifth", "eight": "eighth", "nine": "ninth", "twelve": "twelfth"}
+
+
+def words(n):
+    """12 -> 'twelve', 2026 -> 'two thousand twenty-six', up to the billions."""
+    n = int(n)
+    if n < 0:
+        return "minus " + words(-n)
+    if n < 20:
+        return _ONES[n]
+    if n < 100:
+        return _TENS[n // 10] + ("" if n % 10 == 0 else "-" + _ONES[n % 10])
+    if n < 1000:
+        return _ONES[n // 100] + " hundred" + ("" if n % 100 == 0 else " " + words(n % 100))
+    for size, name in ((10**9, "billion"), (10**6, "million"), (1000, "thousand")):
+        if n >= size:
+            return words(n // size) + " " + name + ("" if n % size == 0 else " " + words(n % size))
+
+
+def ordinal(n):
+    w = words(n); head, _, last = w.rpartition("-") if "-" in w else w.rpartition(" ")
+    sep = "-" if "-" in w else " "
+    last = _ORD.get(last, (last[:-1] + "ieth") if last.endswith("y") else last + "th")
+    return (head + sep if head else "") + last
+
+
+def speakable(text):
+    """Numbers as words, for a voice that can't read digits."""
+    def clock(m):
+        h, mi, ap = int(m.group(1)), int(m.group(2)), (m.group(3) or "")
+        mins = "" if mi == 0 and ap else " o'clock" if mi == 0 else " oh " + words(mi) if mi < 10 else " " + words(mi)
+        return words(h) + mins + (" " + ap.upper().replace(".", "") + ("." if ap.endswith(".") else "") if ap else "")
+    t = re.sub(r"(?<=\d),(?=\d{3}\b)", "", text)              # 1,250 -> 1250
+    t = re.sub(r"\b(\d{1,2}):(\d{2})\s*([ap]\.?m\b\.?)?", clock, t, flags=re.I)
+    t = re.sub(r"\b(\d{1,2})\s*([ap])\.?m\b\.?", lambda m: words(m.group(1)) + " " + m.group(2).upper() + "M", t, flags=re.I)
+    t = re.sub(r"\b(\d+)(st|nd|rd|th)\b", lambda m: ordinal(m.group(1)), t)
+    t = re.sub(r"(\d+)\s*%", r"\1 percent", t)
+    t = re.sub(r"\$(\d+(?:\.\d+)?)", lambda m: m.group(1) + (" dollar" if m.group(1) == "1" else " dollars"), t)
+    t = re.sub(r"\b(\d+)\.(\d+)\b", lambda m: words(m.group(1)) + " point " + " ".join(_ONES[int(d)] for d in m.group(2)), t)
+    t = re.sub(r"\b\d{1,12}\b", lambda m: words(m.group(0)), t)
+    return t
+
+
 class Voice:
     """Speaks sentence by sentence as they arrive, so the first words come out quickly."""
     def __init__(self):
@@ -127,6 +172,7 @@ class Voice:
         if self.kokoro is not None:
             if not text.strip():
                 return np.zeros(0, np.int16)
+            text = speakable(text)            # Kokoro skips digits: "8:51 PM" -> "eight fifty-one PM"
             a = np.asarray(self.kokoro.generate(text, sid=self.sid, speed=KOKORO_SPEED).samples, np.float32)
             return (np.clip(a, -1, 1) * 32767).astype(np.int16)
         chunks = list(self.v.synthesize(text)) if text.strip() else []
