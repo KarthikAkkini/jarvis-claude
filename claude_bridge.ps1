@@ -1,5 +1,6 @@
 ﻿# Controls the Claude desktop app for jarvis.py. Reads one command per line, answers in JSON.
-# It only ever presses "Talk to Claude", "End call", the Claude/Code mode switch and "New chat".
+# It only ever presses "Talk to Claude", "End call", the Claude/Code mode switch, "New chat" and, in Code,
+# the sidebar link to Jarvis's own session ("Jarvis voice calls"), so calls never land in another session.
 # It never presses an approval button.
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
@@ -20,12 +21,29 @@ $AE = [System.Windows.Automation.AutomationElement]
 $cond = New-Object System.Windows.Automation.PropertyCondition($AE::ControlTypeProperty, [System.Windows.Automation.ControlType]::Button)
 
 function Get-ClaudeHandle {
+  # Claude's window on screen (also minimised) comes first. The process's "main window" can be a hidden spare
+  # window, and looking there made status miss live calls and End call press nothing.
+  $v = @(Get-ShownWindows); if ($v.Count) { return $v[0] }
   $p = Get-Process claude -ErrorAction SilentlyContinue |
     Where-Object { $_.MainWindowHandle -ne 0 -and $_.Path -like '*\WindowsApps\Claude_*' } | Select-Object -First 1
   if ($p) { return $p.MainWindowHandle }
   if ($script:hidden -ne [IntPtr]::Zero -and [J.W]::IsWindow($script:hidden)) { return $script:hidden }
   foreach ($h in (Get-HiddenWindows)) { if (Get-ClaudeButtons $h | Where-Object { $_.Current.Name -match '^(Talk to Claude|End call)$' }) { $script:hidden = $h; return $h } }
   [IntPtr]::Zero
+}
+function Get-ShownWindows {
+  # Claude's own top-level windows that are shown (normal, maximised or minimised to the taskbar).
+  $ids = @(Get-Process claude -ErrorAction SilentlyContinue | Where-Object { $_.Path -like '*\WindowsApps\Claude_*' }).Id
+  $list = New-Object System.Collections.ArrayList
+  [void][J.W]::EnumWindows({ param($h, $l)
+    $id = 0; [void][J.W]::GetWindowThreadProcessId($h, [ref]$id)
+    if ($ids -contains $id -and [J.W]::IsWindowVisible($h)) {
+      $t = New-Object Text.StringBuilder 256; $c = New-Object Text.StringBuilder 64
+      [void][J.W]::GetWindowText($h, $t, 256); [void][J.W]::GetClassName($h, $c, 64)
+      if ($c.ToString() -eq 'Chrome_WidgetWin_1' -and $t.ToString() -match 'Claude( Code)?$') { [void]$list.Add($h) }
+    }
+    $true }, [IntPtr]::Zero)
+  @($list)
 }
 function Get-HiddenWindows {
   # Claude's own windows that exist but are hidden (closed to the tray). Chats first, the plain "Claude" ones after.
@@ -139,12 +157,38 @@ function Get-Mode($h) {
   }
   'unknown'
 }
+function Get-JarvisTitle {
+  # The Claude Code session Jarvis's calls go to. Change it by writing another title in jarvis_session.txt.
+  $f = Join-Path $PSScriptRoot 'jarvis_session.txt'
+  if (Test-Path $f) { $t = (Get-Content $f -TotalCount 1).Trim(); if ($t) { return $t } }
+  'Jarvis voice calls'
+}
+function Open-JarvisSession($h) {
+  # Opens Jarvis's own Code session from the sidebar. True only once the window shows that session,
+  # so a call is never started in some other session that happens to be on screen.
+  $title = Get-JarvisTitle
+  $on = { ($AE::FromHandle($h).Current.Name) -like "$title*" }
+  if (& $on) { return $true }
+  if ([J.W]::IsIconic($h)) { [void][J.W]::ShowWindow($h, 4); Start-Sleep -Milliseconds 600 }   # a minimised window ignores clicks
+  $c = New-Object System.Windows.Automation.PropertyCondition($AE::ControlTypeProperty, [System.Windows.Automation.ControlType]::Hyperlink)
+  $link = $null
+  foreach ($e in $AE::FromHandle($h).FindAll([System.Windows.Automation.TreeScope]::Descendants, $c)) {
+    try { $n = $e.Current.Name; if ($n -eq $title -or $n -like "$title *") { $link = $e; break } } catch {}
+  }
+  if (-not $link) { return $false }
+  Invoke-Button $link
+  for ($i = 0; $i -lt 16; $i++) { Start-Sleep -Milliseconds 400; if (& $on) { Start-Sleep -Milliseconds 800; return $true } }
+  $false
+}
 function Start-InMode($want, $dry, $adopt = $false) {
   # want = 'chat': a fresh chat in Claude mode, then Talk to Claude.
-  # want = 'code': end any chat call, switch to Code (the last session shown there), then Talk to Claude.
+  # want = 'code': end any chat call, switch to Code, open the Jarvis session, then Talk to Claude.
   $h = Get-Window
   if ($h -eq [IntPtr]::Zero) { return @{ ok = $false; error = 'Claude app not found' } }
   $wasHidden = -not [J.W]::IsWindowVisible($h)
+  # A call started in a minimised window never shows up to status checks (Claude stops updating a minimised
+  # window), so restore it without taking focus first; Jarvis minimises it again once the call is seen.
+  if (-not $wasHidden -and [J.W]::IsIconic($h) -and -not $dry) { [void][J.W]::ShowWindow($h, 4); Start-Sleep -Milliseconds 700 }
   $label = @{ chat = 'Claude'; code = 'Code' }[$want]
   try {
     $radio = $null
@@ -158,7 +202,12 @@ function Start-InMode($want, $dry, $adopt = $false) {
     if ((Find-End $btns) -and $now -eq $want) { return @{ ok = $true; already = $true; mode = $want } }
     # On a wake (not a switch request) a call that is already open anywhere is kept, never ended.
     if ($adopt -and (Find-End $btns)) { return @{ ok = $true; already = $true; mode = $now } }
-    if ($dry) { return @{ ok = $true; dry = $true; mode = $now; would = $want } }
+    if ($dry) {
+      $has = $false
+      if ($want -eq 'code') { $t = Get-JarvisTitle; $hc = New-Object System.Windows.Automation.PropertyCondition($AE::ControlTypeProperty, [System.Windows.Automation.ControlType]::Hyperlink)
+        foreach ($e in $AE::FromHandle($h).FindAll([System.Windows.Automation.TreeScope]::Descendants, $hc)) { try { $n = $e.Current.Name; if ($n -eq $t -or $n -like "$t *") { $has = $true; break } } catch {} } }
+      return @{ ok = $true; dry = $true; mode = $now; would = $want; jarvis_session = $has }
+    }
     $end = Find-End $btns
     if ($end) { Invoke-Button $end; Start-Sleep -Milliseconds 1500 }
     if ($now -ne $want) {
@@ -185,6 +234,10 @@ function Start-InMode($want, $dry, $adopt = $false) {
     for ($i = 0; $i -lt 16; $i++) {
       $btns = Get-ClaudeButtons $h
       if (Find-End $btns) { return @{ ok = $true; already = $true; mode = $want } }
+      if ($i -eq 0 -and $want -eq 'code' -and -not (Open-JarvisSession $h)) {
+        return @{ ok = $false; no_session = $true; error = "No '$(Get-JarvisTitle)' session in Claude Code" }
+      }
+      if ($i -eq 0 -and $want -eq 'code') { $btns = Get-ClaudeButtons $h }
       $t = $null
       foreach ($n in 'Talk to Claude', 'Start voice mode', 'Use voice mode', 'Voice mode') { if (-not $t) { $t = Find-Named $btns $n } }
       if ($t) { Invoke-Button $t; return @{ ok = $true; mode = $want; mode_switched = ($now -ne $want) } }
@@ -229,6 +282,10 @@ while ($null -ne ($line = [Console]::In.ReadLine())) {
         $r = @{ ok = $true; mode = $(if ($h -ne [IntPtr]::Zero) { Get-Mode $h } else { 'unknown' }); names = @($names | Select-Object -Unique); voice = (Get-VoiceNames $h) }
       }
       'wake'   { $r = Start-InMode 'chat' $false $true }   # Hey Jarvis: fresh chat, unless a call is already open
+      'wakechat' { $r = Start-InMode 'chat' $false $true }
+      'wakecode' { $r = Start-InMode 'code' $false $true } # Hey Jarvis: straight into Code, unless a call is already open
+      'drywakechat' { $r = Start-InMode 'chat' $true $true }
+      'drywakecode' { $r = Start-InMode 'code' $true $true }
       'chat'   { $r = Start-InMode 'chat' $false }         # asked on a call: move it to Chat
       'code'   { $r = Start-InMode 'code' $false }         # asked on a call: move it to Code
       'drychat' { $r = Start-InMode 'chat' $true $true }
@@ -236,7 +293,19 @@ while ($null -ne ($line = [Console]::In.ReadLine())) {
       'mode'   { $h = Get-ClaudeHandle; $r = @{ ok = $true; mode = $(if ($h -ne [IntPtr]::Zero) { Get-Mode $h } else { 'unknown' }) } }
       'end'    {
         $h = Get-ClaudeHandle; $r = @{ ok = $true }
-        if ($h -ne [IntPtr]::Zero) { $b = Find-End (Get-ClaudeButtons $h); if ($b) { Invoke-Button $b } }
+        if ($h -ne [IntPtr]::Zero) {
+          # Minimised, Claude can hide the End call button or ignore the press: restore it without focus first,
+          # end the call, wait until the button is gone, then minimise it again.
+          $wasMin = [J.W]::IsIconic($h)
+          if ($wasMin) { [void][J.W]::ShowWindow($h, 4) }
+          $b = $null
+          for ($i = 0; $i -lt 8 -and -not $b; $i++) { $b = Find-End (Get-ClaudeButtons $h); if (-not $b) { Start-Sleep -Milliseconds 300 } }
+          if ($b) {
+            Invoke-Button $b; $r.ended = $true
+            for ($i = 0; $i -lt 12 -and (Find-End (Get-ClaudeButtons $h)); $i++) { Start-Sleep -Milliseconds 250 }
+          }
+          if ($wasMin) { [void][J.W]::ShowWindow($h, 7) }
+        }
       }
       'minimize' {   # to the taskbar without taking focus; a hidden (tray) window is left hidden
         $h = Get-ClaudeHandle; $r = @{ ok = $true }
