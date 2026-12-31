@@ -9,10 +9,12 @@
     go to the top | go to the bottom
     press <key>  (enter, tab, escape, ctrl+t, ...) type <text>
     minimize|maximize|close <app> ("close Brave", "minimize this")
+    put Brave on the left | move this to the other monitor | snap Notepad to the top right | make this bigger | centre this
     maximize | restore | snap left|right | switch window | show desktop | take a screenshot | full screen
 
 Anything longer ("go back to the inbox", "type a reply to Anna") goes to Claude Code as usual.
-Keys and typing go through screen_agent.ps1, which refuses the Claude app and password boxes.
+Keys and typing go through screen_agent.ps1, which refuses the Claude app and password boxes. The one exception is
+    type in Claude <your words>      puts exactly those words in Claude's message box; you press Enter yourself
 """
 import base64, os, re, time
 
@@ -56,11 +58,8 @@ KEYS = [
     (r"page up", "pageup", False),
 ]
 KEYS = [(re.compile("^(?:%s)$" % rx, re.I), k, b) for rx, k, b in KEYS]
-PRESSABLE = {"enter", "tab", "escape", "esc", "backspace", "delete", "space", "up", "down", "left", "right", "home",
-             "end", "pageup", "pagedown", "f5", "f11", "ctrl+l", "ctrl+f", "ctrl+t", "ctrl+a", "ctrl+c", "ctrl+v", "ctrl+z",
-             "ctrl+y", "ctrl+s", "ctrl+w", "ctrl+tab", "ctrl+shift+tab", "ctrl+shift+t", "alt+left", "alt+right",
-             "shift+enter", "ctrl+plus", "ctrl+minus", "ctrl+0", "ctrl+home", "ctrl+end", "alt+tab", "win+d", "win+up",
-             "win+down", "win+left", "win+right"}
+with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "keys.txt"), encoding="utf-8") as f:
+    PRESSABLE = set(f.read().split())
 SCROLL = re.compile(r"^scroll (up|down)(?: (?:by )?(\w+)(?: (?:times|notches|steps|lines))?| (a (?:little )?bit|a little|a lot|more))?$", re.I)
 PAGES = re.compile(r"^(?:scroll|go|move) (up|down) (?:by )?(?:(half) (?:a |of a )?|(a|one|two|three|four|five|\d{1,2}) (?:full |whole )?)(?:page|screen)s?$", re.I)
 REPEAT = re.compile(r"^(?:(again|once more|one more time|keep going|keep scrolling|scroll more|more|another page|one more page)"
@@ -68,7 +67,40 @@ REPEAT = re.compile(r"^(?:(again|once more|one more time|keep going|keep scrolli
 PRESS = re.compile(r"^(?:press|hit|tap)(?: the)? (.+?)(?: key| button)?$", re.I)
 TYPE = re.compile(r"^type (.+)$", re.I)
 WINDOW = re.compile(r"^(minimi[sz]e|hide|maximi[sz]e|close|quit|exit)(?: the)? (?!(?:this |the )?tab\b)([\w .'&+-]{2,30}?)(?: app| window| browser)?$", re.I)
+_CLAUDE = r"(?:the )?(?:claude|cloud|clod|clawed)(?:'s)?(?: app| code| chat)?(?:'s)?(?: message)?(?: box)?"
+DICTATE = re.compile(r"^(?:type|write|dictate|put)(?: this| that| the following)? (?:in|into|to|on) " + _CLAUDE + r"(?:[\s,.:;-]+(?P<body>.*))?$", re.I | re.S)
+DICTATE_END = re.compile(r"^(?:type|dictate) (?P<body>.+?) (?:in|into|on) " + _CLAUDE + r"[.!]?$", re.I | re.S)
+NOT_WINDOWS = re.compile(r"\b(mouse|cursor|pointer|arrow|volume|brightness|text|font|file|folder|picture|photo|clip|tab|page|line)\b", re.I)
+_WHO = r"(?:the |my )?(?P<who>[\w .'&+-]{2,30}?)(?: app| window| browser)?"
+MONITOR = re.compile(r"^(?:move|send|put|throw|bring|take) " + _WHO + r" (?:to|on|onto|over to) (?:the |my )?(?P<where>other|next|second|first|third) (?:monitor|screen|display)$", re.I)
+PLACE = re.compile(r"^(?P<verb>move|send|put|snap|dock|place) " + _WHO + r" (?:(?:to|on|onto|in|at) )?(?:the )?"
+                   r"(?P<where>(?:top|bottom|upper|lower)[ -](?:left|right)|left|right|top|bottom|middle|cent(?:er|re))"
+                   r"(?P<tail>(?: (?:hand|half|side|corner|of the screen|of my screen))*)$", re.I)
+SIZE = re.compile(r"^(?:make " + _WHO + r" (?P<size>bigger|larger|smaller)|cent(?:er|re) (?:the |my )?(?P<mid>[\w .'&+-]{2,30}?)(?: app| window| browser)?)$", re.I)
 NOTCHES_PER_PAGE = 8
+
+
+def place(t):
+    """('place', spot, app) for "put Brave on the left", "move this to the other monitor", "make this bigger"; else None."""
+    m = MONITOR.match(t)
+    if m:
+        spot = {"first": "monitor1", "second": "monitor2", "third": "monitor3"}.get(m.group("where").lower(), "next")
+    else:
+        m = PLACE.match(t)
+        if m:
+            spot = m.group("where").lower().replace("upper", "top").replace("lower", "bottom")
+            spot = re.sub(r"[ -]", "", spot).replace("middle", "center").replace("centre", "center")
+            if spot in ("top", "bottom") and m.group("verb").lower() != "snap" and not m.group("tail"):
+                return None                                  # "move this to the top": of a list, perhaps
+        else:
+            m = SIZE.match(t)
+            if not m:
+                return None
+            spot = "center" if m.group("mid") else "smaller" if m.group("size").lower() == "smaller" else "bigger"
+    who = (m.groupdict().get("who") or m.groupdict().get("mid")).strip().lower()
+    if NOT_WINDOWS.search(who) or TASKY.search(re.sub(r"^(this|that|it)$", "", who)):
+        return None
+    return "place", spot, "this" if who in ("this", "that", "it", "window") else who
 
 
 def tidy(text):
@@ -83,6 +115,14 @@ def key_name(s):
     s = {"esc": "escape", "return": "enter", "page+down": "pagedown", "page+up": "pageup", "spacebar": "space",
          "ctrl+=": "ctrl+plus", "ctrl+-": "ctrl+minus"}.get(s, s)
     return s
+
+
+def dictation(text):
+    """Your words for Claude's message box: "type in Claude, fix the login page" -> "fix the login page".
+    "" when you only said "type in Claude" (the words come next); None when it isn't dictation."""
+    t = POLITE.sub("", (text or "").strip())
+    m = DICTATE.match(t) or DICTATE_END.match(t)
+    return (m.group("body") or "").strip()[:2000] if m else None
 
 
 class Quick:
@@ -117,6 +157,9 @@ class Quick:
         for rx, k, browser in KEYS:
             if rx.match(t):
                 return ("key", k, browser)
+        p = place(t)
+        if p:
+            return ("say", "I never touch the Claude app, so please do that one yourself.") if "claude" in p[2] else p
         m = WINDOW.match(t)
         if m:
             how = {"minimise": "min", "minimize": "min", "hide": "min", "maximise": "max", "maximize": "max"}.get(m.group(1).lower(), "close")
@@ -140,6 +183,17 @@ class Quick:
             return ("type", body) if 0 < len(body) <= 300 else None
         return None
 
+    def dictate(self, words):
+        """Types your exact words into Claude's message box and never sends them. "" words: only checks that it could.
+        Returns what to say ("" = all fine)."""
+        r = self.eyes.ask("dictate " + base64.b64encode(words.encode()).decode())
+        if r.get("ok"):
+            return ""
+        return {"not in front": "Open the Claude app first, and click its message box.",
+                "not in the box": "Click in Claude's message box first, then tell me again.",
+                "approval": "Claude is asking you to approve something, so I won't type there.",
+                "interrupted": "I had to stop halfway, so check what's in the box."}.get(r.get("refused"), "I couldn't type that in Claude.")
+
     def run(self, cmd):
         """Does it. Returns '' when done (nothing to say), a short sentence to say, or None to pass it to Claude."""
         if cmd[0] == "say":
@@ -150,6 +204,11 @@ class Quick:
             if r.get("ok"):
                 return ""
             return None                                      # not found by that name: let Claude look
+        if cmd[0] == "place":
+            r = self.eyes.ask("place %s %s" % (cmd[1], cmd[2].replace("google ", "").strip()))
+            if r.get("ok"):
+                return ""
+            return "I can't: %s." % r["error"] if r.get("found") and r.get("error") else None
         front = self.eyes.ask("front")
         if front.get("claude"):
             return "The Claude app is in front, and I never act in it. Switch to the app you want first."

@@ -230,7 +230,7 @@ def browser_exe(name):
     return None
 
 
-def find(name):
+def find(name, loose=False):
     table = apps()
     if name in table:
         return name, table[name]
@@ -238,7 +238,37 @@ def find(name):
     if starts:
         n = min(starts, key=len); return n, table[n]
     close = difflib.get_close_matches(name, list(table), n=1, cutoff=0.8)
+    if not close and loose:
+        close = sounds_like(name, table)
     return (close[0], table[close[0]]) if close else (None, None)
+
+
+# The apps worth guessing at when a name was misheard (guessing among all 188 would open odd things).
+COMMON = ("brave browser", "brave", "google chrome", "chrome", "photoshop", "davinci resolve", "capcut", "notepad", "whatsapp",
+          "spotify", "discord", "file explorer", "visual studio code", "premiere pro", "zoom workplace", "microsoft edge", "excel",
+          "powerpoint", "outlook", "onenote", "telegram", "ollama", "copilot", "calculator", "snipping tool", "microsoft teams")
+
+
+def _sound(s):
+    """Roughly how a name sounds: consonants only, with the ones that get mixed up made the same."""
+    s = re.sub(r"[^a-z]", "", s.lower()).replace("ph", "f").replace("ck", "k").replace("sh", "s").replace("ch", "k")
+    return re.sub(r"[aeiouyh]", "", s.translate(str.maketrans("vfwpcgqzjxdm", "bbbbkkkssstn")))
+
+
+def _start(s):
+    return "" if s[0] in "aeiou" else _sound(s)[:1]
+
+
+def sounds_like(name, table):
+    """["brave"] for "vive broso" (said: Brave browser). Only a clear winner among the apps people really use."""
+    want = _sound(name)
+    if len(want) < 4:
+        return []
+    ranked = sorted(((difflib.SequenceMatcher(None, want, _sound(c)).ratio(), c) for c in COMMON), reverse=True)
+    top, best = ranked[0]
+    app = find(ALIAS.get(best, best), loose=False)[0] if top >= 0.72 and _start(name) == _start(best) else None
+    second = next((r for r, c in ranked[1:] if find(ALIAS.get(c, c), loose=False)[0] != app), 0)
+    return [app] if app in table and top - second >= 0.12 else []
 
 
 def _windows(word):
@@ -363,7 +393,7 @@ def run(kind, name, value=None):
             return f"no app called {name}"     # a page Jarvis doesn't know: Claude Code finds it
         if name in SYSTEM and not find(name)[0]:
             os.startfile(SYSTEM[name]); return "opened " + name
-    app, appid = find(name)
+    app, appid = find(name, loose=kind == "open")      # a misheard name may be guessed for opening, never for the rest
     # The word to look for in window titles: the app's own name, not "Adobe", "Google" or a year.
     words = [w for w in (app or name).split() if not w.isdigit() and w not in ("adobe", "google", "microsoft", "for", "acer")]
     word = max(words, key=len) if words else (app or name)

@@ -163,10 +163,14 @@ class Voice:
                 from piper import PiperVoice
             self.v = PiperVoice.load(VOICE)
             self.rate = self.v.config.sample_rate
-        self.q, self.speaking, self.level = queue.Queue(), False, 0.0
-        self.stop = threading.Event()
+        # Two workers: one turns text into sound while the other is still playing the sentence before it.
+        self.q, self.ready, self.level = queue.Queue(), queue.Queue(maxsize=3), 0.0
+        self.turn, self.left, self.count = 0, 0, threading.Lock()    # hush() moves to the next turn: older speech is dropped
+        self.on_say = None                    # called with each sentence as it starts to play (the subtitles)
+        self.cache = {}                       # short phrases ("Yes?") are kept, so they play at once
+        threading.Thread(target=self._make, daemon=True).start()
         threading.Thread(target=self._play, daemon=True).start()
-        self.say_now("")                      # warm up, so the first real sentence is quick
+        self.say_now("Yes?")                  # warm up, so the first real sentence is quick
 
     def audio(self, text):
         if self.kokoro is not None:
@@ -180,41 +184,64 @@ class Voice:
 
     def say(self, text):
         if text.strip():
-            self.q.put(text)
+            with self.count:
+                self.left += 1
+            self.q.put((self.turn, text))
 
     def say_now(self, text):
-        self.audio(text)
+        return self._sound(text)
 
     def busy(self):
-        return self.speaking or not self.q.empty()
+        return self.left > 0
 
     def hush(self):
-        self.stop.set()
-        while not self.q.empty():
-            try: self.q.get_nowait()
-            except queue.Empty: break
+        self.turn += 1
+
+    def _sound(self, text):
+        a = self.cache.get(text)
+        if a is None:
+            a = self.audio(text)
+            if len(text) < 40:
+                if len(self.cache) > 60:
+                    self.cache.clear()
+                self.cache[text] = a
+        return a
+
+    def _done(self):
+        with self.count:
+            self.left -= 1
+
+    def _make(self):
+        while True:
+            turn, text = self.q.get()
+            try:
+                a = self._sound(text) if turn == self.turn else None
+            except Exception:
+                logging.exception("offline voice"); a = None
+            self.ready.put((turn, a, text))
 
     def _play(self):   # AUDIO: the microphone reopen (jarvis.py) never resets sound while this plays
         import sounddevice as sd
         while True:
-            text = self.q.get(); self.stop.clear(); self.speaking = True
+            turn, a, text = self.ready.get()
             try:
-                a = self.audio(text)
-                step = self.rate // 20
-                with AUDIO, sd.OutputStream(samplerate=self.rate, channels=1, dtype="int16") as out:
-                    for i in range(0, len(a), step):
-                        if self.stop.is_set():
-                            break
-                        part = a[i:i + step]
-                        self.level = min(1.0, float(np.sqrt(np.mean(part.astype(np.float32) ** 2))) / 5000)
-                        out.write(part.reshape(-1, 1))
+                if a is not None and turn == self.turn:
+                    if self.on_say:
+                        self.on_say(text)
+                    step = self.rate // 20
+                    with AUDIO, sd.OutputStream(samplerate=self.rate, channels=1, dtype="int16") as out:
+                        for i in range(0, len(a), step):
+                            if turn != self.turn:
+                                break
+                            part = a[i:i + step]
+                            self.level = min(1.0, float(np.sqrt(np.mean(part.astype(np.float32) ** 2))) / 5000)
+                            out.write(part.reshape(-1, 1))
+                    if self.left == 1 and turn == self.turn:
+                        time.sleep(0.25)      # let the room go quiet before listening again
             except Exception:
                 logging.exception("offline voice")
             finally:
-                self.level = 0.0
-                if self.q.empty():
-                    time.sleep(0.35)          # let the room go quiet before listening again
-                    self.speaking = False
+                self.level = 0.0; self._done()
 
 
 def _load_kokoro():

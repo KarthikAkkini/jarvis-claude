@@ -4,7 +4,7 @@ Say "Hey Jarvis" -> the screen appears -> the script presses "Talk to Claude".
 The conversation, the voice and the work all happen in the Claude chat that is open.
 Approvals are never pressed here: Claude is brought forward so you can decide.
 """
-import glob, json, logging, math, os, queue, re, socket, subprocess, sys, threading, time
+import ctypes, datetime, glob, json, logging, math, os, queue, re, socket, subprocess, sys, threading, time
 import tkinter as tk
 import numpy as np
 import voice_filter as vf
@@ -17,6 +17,9 @@ import screen
 import agent
 import quick as quickcmd
 import brain
+import calls
+import display
+import mail
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 WAKE_THRESHOLD = 0.3      # raise to 0.5 if it wakes by mistake, lower to 0.2 if it misses you
@@ -24,7 +27,11 @@ SHRINK_AFTER = 4          # seconds before the big screen moves into the corner 
 QUIET_HANGUP = 180        # seconds of silence before the call is ended for you
 SPEECH_LEVEL = 500        # microphone level that counts as sound
 OFFLINE_MODE = True        # no internet: Jarvis talks on its own (local model + offline voice)
-OFFLINE_QUIET = 60         # offline chat ends after this many seconds of silence
+OFFLINE_QUIET = 40         # a chat with Jarvis ends after this many seconds without a word meant for it
+TALK_PAUSE = 8             # you've finished talking after this many quiet blocks of 80 ms (8 = 0.64 s)
+WATCH_MAIL = True          # look for new email that matters and offer to help ("stop watching my email" turns it off)
+FULL_SCREEN = True         # the big see-through display when Jarvis wakes (display.py); False: only the orb
+MAIL_EVERY = 600           # seconds between checks; none while you're away from the laptop
 MINIMIZE_ON_WAKE = True    # after "Hey Jarvis" connects, Claude's window goes to the taskbar (the call keeps running)
 CHAT_FIRST = True        # "Hey Jarvis" starts the call in START_MODE; say "Jarvis, switch to Code / Chat" to move.
                           # False: the call starts in whatever chat or session is on screen, as before.
@@ -40,6 +47,13 @@ BARGE_MARGIN = 0.08        # how much surer than usual the voice check must be w
 WAKE_REPLY = "Yes?"        # said in Jarvis's voice as soon as it hears its name, before the Claude call connects ("" for none)
 CONNECT_WAIT = 40         # seconds to wait for a Code call to show up before saying it did not start
 RATE, CHUNK = 16000, 1280
+YES_FILE = os.path.join(os.environ.get("TEMP", HERE), "jarvis_yes")    # touched when you say yes (jarvis_mcp.py checks it)
+# Half a sentence: wait a moment for the rest instead of answering it.
+UNFINISHED = re.compile(r"(\b(and|or|but|because|the|a|an|to|of|for|with|my|if|um|uh|from|your)\W*|,\s*|\.\.\.\s*|\u2026\s*)$", re.I)
+HEY = re.compile(r"^\W*(hey|ok|okay)\W+j[ae]r?v[a-z]+\b", re.I)
+# Names it should hear right. The "open X, close X" wording helps it tell "close" from "Claude".
+HOTWORDS = "Jarvis, open Brave, close Brave, close Chrome, Claude, Karthik, Gmail, WhatsApp, Instagram, Photoshop, CapCut, DaVinci Resolve"
+MAIL_SWITCH = re.compile(r"\b(stop|don'?t|pause|start|resume|keep)\b.{0,20}\b(watch|check|monitor|read)(ing)?\b.{0,20}\be-?mails?\b", re.I)
 KEY, CYAN, DIM, GOLD, RED = "#010203", "#38e1ff", "#0e5c73", "#ffb43a", "#ff5548"
 
 logging.basicConfig(filename=os.path.join(HERE, "jarvis.log"), level=logging.INFO,
@@ -112,6 +126,10 @@ class Jarvis:
         self.switch, self.switch_to, self.mode = threading.Event(), None, None
         self.bridge = Bridge()
         self.cbrain, self.claude_ok, self.force_app = None, None, None
+        self.hearing = False                  # you are in the middle of a sentence
+        self.news, self.opening, self.skips, self.talk_at = [], None, 0, 0.0    # emails to mention; the one being mentioned
+        self.show = display.Display() if FULL_SCREEN and not dry else None
+        self.heard, self.said, self.working, self.told = "", "", False, []      # what the display shows
         self.voice = None                     # Jarvis's own voice, loaded in the background (load_voice)
         if ONLINE_VOICE == "jarvis" and not dry:
             self.cbrain = brain.ClaudeBrain()     # is Claude Code signed in? checked once, in the background
@@ -143,6 +161,7 @@ class Jarvis:
         threading.Thread(target=self.load_voice, daemon=True).start()   # ready for the "Yes?" on the first wake
         threading.Thread(target=self.check_phrases, daemon=True).start()
         threading.Thread(target=self.reminder_clock, daemon=True).start()
+        threading.Thread(target=self.mail_clock, daemon=True).start()
         first = True
         while True:
             try:
@@ -159,8 +178,8 @@ class Jarvis:
     def hear(self, sd, model):
         q = queue.Queue(); model.reset()
         cut, recent = sp.Segmenter(), []
-        # Conversation gets its own cutter: whole sentences, until you pause for about 1 s (up to 15 s).
-        talk, hush_until = sp.Segmenter(pause=12, longest=190, overlap=0, vad=cut.vad), 0.0
+        # Conversation gets its own cutter: whole sentences, until you pause for TALK_PAUSE (up to 15 s).
+        talk, hush_until = sp.Segmenter(pause=TALK_PAUSE, longest=190, overlap=0, vad=cut.vad), 0.0
         barge = {"ok": False, "checking": False, "at": 0}   # you talking over Jarvis (barge-in)
         opened = report = last_real = time.time(); near = 0.0
         blocks, loud, best = 0, 0.0, 0.0
@@ -214,6 +233,7 @@ class Jarvis:
                     talk.reset(); said = None
                 else:
                     said = talk.add(x, talking)
+                self.hearing = bool(talk.seg)
                 # Offline chat and calls: whole sentences. Idle: short phrases, only to spot "Jarvis".
                 if said is not None and self.state == "offline":
                     try:
@@ -302,13 +322,17 @@ class Jarvis:
                     continue
                 if self.state not in ready or self.busy():
                     continue
+                call = calls.on_call() if self.state == "idle" else None
+                if call == "claude":
+                    continue                      # you're talking to Claude: one assistant at a time (click the orb for Jarvis)
                 t = time.time(); p = self.owner.score(self.ears.embed(a))
                 if p < self.owner.limit:
                     continue
                 # The wake-word model alone also fires on "my Jarvis project": unless it is very sure, the words
                 # must show you are talking to Jarvis ("Hey Jarvis", "Jarvis, ...").
                 heard = self.ears.words(a, fast=True)
-                yes = (hey and wscore >= 0.7) or sp.addressed(heard, strict=hey)
+                # On a call with anyone else, only a clear "Hey Jarvis" counts, not your talk with them.
+                yes = bool(HEY.search(heard)) if call else (hey and wscore >= 0.7) or sp.addressed(heard, strict=hey)
                 logging.info("phrase check: voice %.2f (needs %.2f), name heard %s, %.1f s", p, self.owner.limit, yes, time.time() - t)
                 if yes and self.state in ready:
                     self.last_sound = time.time(); self.wake.set()
@@ -330,11 +354,9 @@ class Jarvis:
         return ok
 
     def control(self):
-        if not self.dry and self.bridge.ask("status").get("call"):
-            if ONLINE_VOICE == "jarvis":
-                self.hang_up(); self.state = "idle"   # one voice only: Jarvis (with the Claude Code brain) takes over
-            else:
-                self.wake.set()                  # started during a call: show the screen for it
+        if not self.dry and ONLINE_VOICE != "jarvis" and self.bridge.ask("status").get("call"):
+            self.wake.set()                      # started during a call: show the screen for it
+        # In Jarvis-voice mode a running Claude call is left alone: Jarvis stays silent until it ends.
         while True:
             self.wake.wait(); self.wake.clear(); self.stop_call.clear()
             self.state, self.note = "connecting", ""
@@ -342,6 +364,8 @@ class Jarvis:
             if OFFLINE_MODE and not self.dry and not offline.online() and not offline.online(timeout=4):
                 self.offline_chat(); continue
             if ONLINE_VOICE == "jarvis" and not self.dry and not self.force_app and self.claude_ready():
+                if calls.on_call(0) == "claude":
+                    self.hang_up()               # you clicked the orb during a Claude call: one voice only
                 self.offline_chat(cloud="claude"); continue
             start_mode, self.force_app = self.force_app or START_MODE, None
             if WAKE_REPLY and not self.dry and self.voice is not None and not self.bridge.ask("status").get("call"):
@@ -431,8 +455,92 @@ class Jarvis:
         try:
             if self.voice is None:
                 self.voice = offline.Voice()
+            self.voice.on_say = self.subtitle
         except Exception:
             logging.exception("voice preload")
+
+    # ---- the display: what Jarvis heard, says and does, and what is waiting for you
+    def subtitle(self, text):
+        self.said = text
+
+    def step(self, tool, a):
+        """One line on the display for each thing Claude does."""
+        tool = tool.split("__")[-1]
+        s = {"look": "Looking at your screen", "click": "Clicking", "click_at": "Clicking " + str(a.get("what", ""))[:40],
+             "drag": "Dragging " + str(a.get("what", ""))[:40], "type_text": "Typing", "press_key": "Pressing " + str(a.get("key", "")),
+             "scroll": "Scrolling " + str(a.get("direction", "")), "switch_to_app": "Opening " + str(a.get("app", "")),
+             "window": str(a.get("action", "")).capitalize().replace("ize", "izing").replace("Close", "Closing").replace("Place", "Moving") + " " + str(a.get("app", "")),
+             "open_website": "Going to " + re.sub(r"^https?://(www\.)?", "", str(a.get("url", "")))[:50],
+             "email": "Writing a draft reply" if a.get("draft") else "Checking your email", "wait": "Waiting for it to load",
+             "WebSearch": "Searching the web: " + str(a.get("query", ""))[:60], "WebFetch": "Reading " + str(a.get("url", ""))[:50]}.get(tool)
+        if s and self.show:
+            self.show.send(step=s.strip())
+
+    def cards(self):
+        out = []
+        for i in self.told[-2:]:
+            out.append({"title": "Email from " + i["from"][:40], "text": i["gist"]})
+        try:
+            now = datetime.datetime.now()
+            for r in sorted(jot._load(jot.REMINDERS), key=lambda r: r["when"])[:2]:
+                w = datetime.datetime.fromisoformat(r["when"])
+                out.append({"title": "Reminder, " + w.strftime("%I:%M %p" if w.date() == now.date() else "%a %d %b, %I:%M %p").lstrip("0"), "text": r["text"]})
+        except Exception:
+            pass
+        class Power(ctypes.Structure):
+            _fields_ = [("ac", ctypes.c_ubyte), ("flag", ctypes.c_ubyte), ("pct", ctypes.c_ubyte), ("x", ctypes.c_ubyte), ("a", ctypes.c_uint), ("b", ctypes.c_uint)]
+        p = Power(); ctypes.windll.kernel32.GetSystemPowerStatus(ctypes.byref(p))
+        if p.pct <= 100:
+            out.append({"title": "Battery", "text": "%d%%%s" % (p.pct, ", charging" if p.ac == 1 else "")})
+        return out
+
+    def update_display(self, st, lvl):
+        """Called for every frame of the orb; only what changed is sent."""
+        d = self.show
+        on = st in ("offline", "connecting", "approval", "reminder", "error")
+        if on and not getattr(self, "was_on", False):
+            self.heard = self.said = ""; d.send(cards=self.cards())
+        self.was_on = on
+        speaking = self.voice is not None and self.voice.busy()
+        status = {"connecting": "One moment", "approval": "Claude needs your approval", "reminder": "Reminder", "error": "Something went wrong"}.get(
+            st, "Speaking" if speaking else "Working on it" if self.working else "Listening")
+        d.send(mode="full" if on else "hidden")
+        if on:
+            d.send(status=status, heard=self.heard, said=self.said if speaking or not self.heard else "", note=self.note, busy=self.working,
+                   look="offline" if st == "offline" and self.cloud != "claude" else "work" if self.working and st == "offline" else st if st in ("approval", "reminder", "error") else "idle",
+                   level=round(min(1.0, lvl * 1.4), 2))
+
+    # ---- email: looks, tells, asks. Nothing starts without your yes.
+    @staticmethod
+    def present(seconds):
+        """True if the keyboard or mouse was used in the last so many seconds."""
+        class Last(ctypes.Structure):
+            _fields_ = [("size", ctypes.c_uint), ("tick", ctypes.c_uint)]
+        s = Last(ctypes.sizeof(Last), 0)
+        ctypes.windll.user32.GetLastInputInfo(ctypes.byref(s))
+        return ((ctypes.windll.kernel32.GetTickCount() - s.tick) & 0xffffffff) / 1000 < seconds
+
+    def free(self):
+        """A good moment to speak up: you're here, not on a call, and nothing fills the screen (film, game, slides)."""
+        st = ctypes.c_int(0)
+        ctypes.windll.shell32.SHQueryUserNotificationState(ctypes.byref(st))
+        return self.state == "idle" and not self.busy() and self.present(180) and st.value == 5 and not calls.on_call()
+
+    def mail_clock(self):
+        time.sleep(60); at = 0.0
+        while True:
+            time.sleep(10)
+            try:
+                if not WATCH_MAIL or self.dry or not self.claude_ok or os.path.exists(mail.OFF):
+                    self.news = []; continue
+                if time.time() - at > MAIL_EVERY and self.present(600):
+                    at = time.time()
+                    self.news += [dict(i, at=at) for i in mail.check()]
+                self.news = [i for i in self.news if time.time() - i["at"] < 3 * 3600]      # too old to bring up
+                if self.news and self.free():
+                    self.opening = self.news.pop(0); self.told = (self.told + [self.opening])[-5:]; self.wake.set(); time.sleep(20)
+            except Exception as e:
+                logging.info("email check failed, trying again later: %s", str(e)[:160])
 
     def barge_check(self, audio, barge, voice):
         try:
@@ -452,13 +560,25 @@ class Jarvis:
         each sentence as soon as it's written; say "stop" to end it."""
         t = time.time()
         try:
-            full = think.reply(text, self.voice.say)
-            jot.log("online", "Jarvis", full)
-            logging.info("claude brain: answered in %.1f s", time.time() - t)
+            first = []; self.working = True
+            def say(s):
+                if not first:
+                    first.append(time.time() - t)
+                self.voice.say(s)
+            full = think.reply(text, say)
+            if full == brain.SKIP:
+                self.skips += 1; logging.info("claude brain: not meant for Jarvis"); return
+            if full != "Stopped.":
+                self.skips = 0; jot.log("online", "Jarvis", full)
+            logging.info("claude brain: first words in %.1f s, answered in %.1f s (%s)", first[0] if first else 0, time.time() - t, think.model)
         except Exception:
             logging.exception("claude brain")
             self.voice.say("Sorry, I couldn't reach Claude just now. Please try again.")
-        self.last_sound = time.time()
+        finally:
+            self.working = False
+            if self.show:
+                self.show.send(step="")
+        self.last_sound = self.talk_at = time.time()
 
     def task_hears(self, text, say):
         """Screen tasks (agent.py): answers a question the task asked, stops it, or starts a new one. True if used."""
@@ -555,8 +675,18 @@ class Jarvis:
         while True:
             time.sleep(5)
             try:
+                late = getattr(self, "late", [])
+                if late and not calls.on_call():     # came due during a call: said now that it's over
+                    self.late = []
+                    self.speak("Karthik, while you were on your call: " + ", ".join(late) + ".", "reminder")
                 for r in jot.due():
                     logging.info("reminder due")
+                    if self.state == "idle" and calls.on_call():     # on screen only, never into your call
+                        self.late = getattr(self, "late", []) + [r["text"]]
+                        self.state, self.note = "reminder", r["text"][:60]; time.sleep(9)
+                        if self.state == "reminder":
+                            self.state, self.note = "idle", ""
+                        continue
                     shown = self.state == "idle"
                     if shown:                    # pop the big orb up in the middle with the reminder on it
                         self.state = "reminder"
@@ -583,12 +713,17 @@ class Jarvis:
 
     def check_claude(self):
         ok, why = self.cbrain.check() if self.cbrain.available() else (False, "Claude Code not installed")
-        self.claude_ok = ok; logging.info("claude brain %s: %s", "ready" if ok else "not available", why[:100])
+        self.claude_ok = ok
+        if ok and self.state in ("loading", "idle"):
+            self.cbrain.warm()                   # running and waiting before the first "Jarvis"
+        logging.info("claude brain %s: %s", "ready" if ok else "not available", why[:100])
 
     def offline_chat(self, cloud=False):
         """Jarvis's own voice with a brain behind it: cloud="claude" (online: Claude Code in the background),
         False (no internet: local model) or True (Claude unavailable: OmniRoute's free models)."""
         self.cloud = cloud
+        opening, self.opening = self.opening, None    # Jarvis starts this chat itself, about an email
+        there = calls.on_call()                       # already on a call when you woke Jarvis: then it may answer
         side = "online" if cloud == "claude" else "offline"
         self.state, self.note = "offline", ""
         logging.info("jarvis voice: %s", {"claude": "Claude brain", True: "backup cloud brain"}.get(cloud, "offline brain"))
@@ -596,12 +731,12 @@ class Jarvis:
             if self.ears is None:
                 self.ears = sp.Ears()
             if self.voice is None:
-                self.voice = offline.Voice()
+                self.voice = offline.Voice(); self.voice.on_say = self.subtitle
             if self.brain is None:
                 self.brain = offline.Brain()
             if cloud == "claude":
-                think = self.cbrain; think.reset(); ready = True
-                threading.Thread(target=think.warm, daemon=True).start()   # ready by the time you finish talking
+                think = self.cbrain; think.on_step = self.step; ready = True
+                threading.Thread(target=think.warm, args=(True,), daemon=True).start()   # ready by the time you finish talking
             else:
                 think = self.brain; ready = offline.start_omni() if cloud else offline.start_ollama()
         except Exception:
@@ -611,36 +746,89 @@ class Jarvis:
             time.sleep(5); self.state = "idle"; return
         if not cloud:
             threading.Thread(target=self.brain.warm, daemon=True).start()
-        self.voice.say("Yes, Karthik? How can I help?" if cloud == "claude" else
+        context = ""
+        if opening and cloud == "claude":
+            context = ("(You just spoke up on your own: %s That is all he has heard. The email: from %s, mailbox %s, thread id %s. What "
+                       "you offered: %s. He has not agreed yet: do it only if he says yes.) He answers: " %
+                       (json.dumps(opening["gist"] + " " + opening["offer"]), opening["from"], opening["box"], opening["id"], opening["task"]))
+            logging.info("jarvis speaks up about an email")
+        self.voice.say("Karthik, " + opening["gist"] + " " + opening["offer"] if context else
+                       WAKE_REPLY or "Yes?" if cloud == "claude" else
                        "Hello Karthik. Claude isn't available right now, so I'm on my backup brain. How can I help?" if cloud else
                        "Hello Karthik. There's no internet right now, so I'm running offline. How can I help?")
         while not self.offq.empty():
             self.offq.get_nowait()
-        self.last_sound = time.time(); back = False
+        self.last_sound = self.talk_at = time.time(); self.skips = 0; back = False
+        dictate_until = 0.0                       # after "type in Claude": the next thing you say is typed there
+        held, held_at = "", 0.0                   # the first half of a sentence you haven't finished
         job = [None]                              # the Claude Code job running now (it can take a while)
         while not self.stop_call.is_set():
             working = job[0] is not None and job[0].is_alive()
             if working:
-                self.last_sound = time.time()     # a long job is not silence
-            if time.time() - self.last_sound > OFFLINE_QUIET and not self.voice.busy():
+                self.talk_at = time.time()        # a long job is not silence
+            elif self.voice.busy() or self.hearing and time.time() - self.talk_at < OFFLINE_QUIET + 15:
+                self.talk_at = max(self.talk_at, time.time() - OFFLINE_QUIET + 5)     # don't leave mid-sentence
+            if time.time() - self.talk_at > OFFLINE_QUIET:
                 logging.info("offline chat ended: quiet"); break
+            if self.skips >= 2:
+                logging.info("offline chat ended: you're talking to someone else"); break
+            call = calls.on_call()
+            if call and call != there:
+                logging.info("offline chat ended: a call started (%s)", call)
+                self.voice.hush(); think.stop() if cloud == "claude" else None; break
             try:
-                a = self.offq.get(timeout=0.5)
+                a = self.offq.get(timeout=0.2)
             except queue.Empty:
-                continue
-            try:
-                if self.owner and self.owner.score(self.ears.embed(a)) < self.owner.limit:
-                    continue                      # not Karthik's voice
-                text = self.ears.words(a, "Jarvis Karthik Claude Photoshop Gmail").strip()
-                if len(re.sub(r"\W", "", text)) < 2:
+                if not held or self.hearing or time.time() - held_at < 1.2:
                     continue
-                self.last_sound = time.time(); logging.info("offline: heard %d words", len(text.split()))
-                jot.log(side, "Karthik", text)
+                a = None                          # nothing more came: answer what there is
+            try:
+                t0 = time.time(); text = ""
+                if a is not None:
+                    if self.owner and self.owner.score(self.ears.embed(a)) < self.owner.limit:
+                        continue                  # not Karthik's voice
+                    text = self.ears.words(a, HOTWORDS).strip()
+                    if len(re.sub(r"\W", "", text)) < 2:
+                        continue
+                    if UNFINISHED.search(text) and len(held) < 300:
+                        held, held_at = (held + " " + text).strip(), time.time(); continue
+                text, held = (held + " " + text).strip(), ""
+                logging.info("offline: heard %d words (understood in %.2f s)", len(text.split()), time.time() - t0)
+                self.last_sound = self.talk_at = time.time()
+                jot.log(side, "Karthik", text); self.heard, self.said = text, ""
+                # "type in Claude ...": your exact words, handled before anything else, so dictated words are never
+                # taken as a yes, a command or a question. Never sent: you press Enter.
+                words = quickcmd.dictation(text)
+                if words is None and time.time() < dictate_until:
+                    words = "" if screen.CANCEL.fullmatch(text) or re.fullmatch(r"\W*never ?mind\W*", text, re.I) else text
+                    dictate_until = 0.0
+                    if not words:
+                        self.voice.say("Okay."); continue
+                if words is not None:
+                    said = self.qk.dictate(words); logging.info("offline: dictated %d words to Claude %s", len(words.split()), said)
+                    dictate_until = time.time() + 12 if not words and not said else 0.0
+                    self.voice.say(said or ("Go ahead." if not words else "Typed. Press Enter when you're happy with it."))
+                    self.last_sound = time.time(); continue
+                if agent.answer(text) is True and len(text.split()) <= 8:
+                    with open(YES_FILE, "w"):     # proof of a spoken yes, for the "needs your OK" lock
+                        pass
+                if context and agent.answer(text) is False and len(text.split()) <= 6:
+                    self.voice.say("No problem, I'll leave it."); break
+                m = MAIL_SWITCH.search(text)
+                if m:
+                    off = m.group(1).lower() in ("stop", "pause") or m.group(1).lower().startswith("don")
+                    if off:
+                        with open(mail.OFF, "w"):
+                            pass
+                    elif os.path.exists(mail.OFF):
+                        os.remove(mail.OFF)
+                    self.voice.say("Okay, I'll stop watching your email." if off else "Okay, I'm watching your email again."); continue
                 if working:
                     # You spoke mid-job: the job stops, and whatever you said becomes the new request (Claude
                     # remembers what it was doing, so "no, the other chat" or "actually open YouTube" just work).
-                    think.stop(); self.voice.hush(); job[0].join(timeout=10)
-                    if screen.CANCEL.fullmatch(text) or offline.BYE.search(text):
+                    quit_it = screen.CANCEL.fullmatch(text) or offline.BYE.search(text)
+                    self.voice.hush(); (think.stop if quit_it else think.interrupt)(); job[0].join(timeout=10)
+                    if quit_it:
                         self.voice.say("Okay, I've stopped."); continue
                     logging.info("offline: interrupted, new request")
                     text = "(Karthik interrupted you while you were working, and said:) " + text
@@ -685,7 +873,8 @@ class Jarvis:
                 elif cmd and (lambda r: not r.startswith("no ") and " 0 window" not in r and (self.voice.say(instant.say_for(cmd, r)) or True))(str(instant.run(*cmd))):
                     logging.info("offline: did %s %s", cmd[0], cmd[1])
                 elif cloud == "claude":
-                    job[0] = threading.Thread(target=self.claude_job, args=(think, text), daemon=True); job[0].start()
+                    job[0] = threading.Thread(target=self.claude_job, args=(think, context + text), daemon=True); job[0].start()
+                    context = ""
                 else:
                     t = time.time(); full = think.reply(text, self.voice.say, cloud=cloud); jot.log(side, "Jarvis", full)
                     logging.info("offline: answered in %.1f s", time.time() - t)
@@ -699,6 +888,8 @@ class Jarvis:
                 break
             time.sleep(0.1)
         self.voice.hush(); self.state = "idle"; logging.info("offline mode off")
+        if cloud == "claude":
+            threading.Thread(target=think.fresh, daemon=True).start()     # a new Claude, ready for the next "Jarvis"
         if back:
             self.last_sound = time.time(); self.wake.set()     # straight into the normal Claude call
 
@@ -739,7 +930,13 @@ class Jarvis:
         if getattr(self, "orb", None) is None:
             return self.draw_classic()
         t, st = time.time(), self.state
-        if st in ("idle", "loading"):
+        big = self.show is not None and self.show.alive()     # the full-screen display is up: the orb stays small, to click
+        if self.show:
+            try:
+                self.update_display(st, max(self.level, self.voice.level if self.voice else 0.0))
+            except Exception:
+                logging.exception("display"); self.show = None
+        if st in ("idle", "loading") or big:
             size, where = 64, "corner"
         else:
             if st not in ("live", "approval", "offline"):
@@ -752,7 +949,7 @@ class Jarvis:
         self.place(size, where)
         cl = getattr(self, "cloud", False)
         title = {"reminder": "REMINDER", "offline": ("J.A.R.V.I.S" if cl == "claude" else "BACKUP" if cl else "OFFLINE"), "connecting": "CONNECTING", "live": "J.A.R.V.I.S", "approval": "APPROVAL NEEDED", "error": "PROBLEM"}.get(st, "")
-        sub = {"offline": ("Claude brain" if cl == "claude" else "free cloud brain" if cl else "local brain"), "live": ("click to end" if size > 300 else ""), "approval": "check Claude",
+        sub = {"offline": ("" if cl == "claude" else "free cloud brain" if cl else "local brain"), "live": ("click to end" if size > 300 else ""), "approval": "check Claude",
                "connecting": (self.mode or "").upper()}.get(st, "")
         try:
             v = getattr(self, "voice", None); lvl = max(self.level, v.level if v else 0.0)

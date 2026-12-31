@@ -1,6 +1,6 @@
 """Hears "Jarvis" in any phrase, and only in the owner's voice. Everything runs on this PC.
 voice_id.npz holds learned numbers only, never audio. What you say is never written anywhere."""
-import glob, os, re
+import glob, logging, os, re
 import numpy as np
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -18,6 +18,7 @@ PC_TASK = re.compile(
     r"(edit|cut|trim|render|export) (the |my |this )?(video|clip|reel|poster|photo)|(this|that|the) (file|folder))\b", re.I)
 
 
+USE_GPU = True                # hear on the NVIDIA graphics card (much quicker, little memory); False: the processor
 TALK_MODEL = "small.en"      # what you say is heard with this Whisper model ("base" is quicker but mishears more)
 
 
@@ -75,6 +76,20 @@ class Segmenter:
         return None
 
 
+def _find_nvidia():
+    """Lets the speech model find NVIDIA's libraries (pip: nvidia-cublas-cu12, nvidia-cudnn-cu12)."""
+    import importlib.util
+    for name in ("nvidia.cublas", "nvidia.cudnn"):
+        try:
+            spec = importlib.util.find_spec(name)
+        except ImportError:
+            continue
+        for d in (spec.submodule_search_locations or []) if spec else []:
+            b = os.path.join(d, "bin")
+            if os.path.isdir(b) and b not in os.environ["PATH"]:
+                os.environ["PATH"] = b + os.pathsep + os.environ["PATH"]; os.add_dll_directory(b)
+
+
 class Ears:
     def __init__(self):
         import sherpa_onnx as so
@@ -84,6 +99,20 @@ class Ears:
         def local(name):
             p = glob.glob(os.path.expanduser(f"~/.cache/huggingface/hub/models--Systran--faster-whisper-{name}/snapshots/*/model.bin"))
             return os.path.dirname(p[0]) if p else None
+        self.gpu, talk = False, local(TALK_MODEL)
+        if USE_GPU and talk:
+            try:
+                _find_nvidia()
+                self.talker = self.whisper = WhisperModel(talk, device="cuda", compute_type="int8_float16")
+                self._hear(self.talker, np.zeros(RATE, np.float32), "Jarvis", 1)      # a missing library shows up here
+                self.gpu = True
+            except Exception as e:
+                logging.info("ears: graphics card not usable (%s), using the processor", str(e)[:120])
+        logging.info("ears: listening on the %s", "graphics card" if self.gpu else "processor")
+        if not self.gpu:
+            self._load_cpu(WhisperModel, local)
+
+    def _load_cpu(self, WhisperModel, local):
         # Two ears: "base" is quick, for spotting "Jarvis"; "small.en" understands far better, for what you actually say.
         self.whisper = WhisperModel(local("base"), device="cpu", compute_type="int8", cpu_threads=4)
         talk = local(TALK_MODEL)
@@ -106,8 +135,11 @@ class Ears:
 
     def words(self, audio, hotwords="Jarvis", fast=False):
         a = np.asarray(audio, np.float32); a = a / max(np.abs(a).max(), 1) * 0.5
-        model = self.whisper if fast else self.talker
-        seg, _ = model.transcribe(a, language="en", beam_size=1 if fast else 3, without_timestamps=True,
+        return self._hear(self.whisper if fast else self.talker, a, hotwords, 1 if fast else 3)
+
+    @staticmethod
+    def _hear(model, a, hotwords, beam):
+        seg, _ = model.transcribe(a, language="en", beam_size=beam, without_timestamps=True,
                                   condition_on_previous_text=False, hotwords=hotwords)
         return " ".join(s.text for s in seg if s.no_speech_prob < 0.8).strip()
 

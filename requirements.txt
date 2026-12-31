@@ -6,3 +6,7 @@ faster-whisper
 sherpa-onnx
 scikit-learn
 piper-tts
+PySide6-Essentials
+# NVIDIA graphics card only: hearing about ten times quicker
+nvidia-cublas-cu12
+nvidia-cudnn-cu12==9.*

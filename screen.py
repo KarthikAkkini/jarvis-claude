@@ -127,6 +127,7 @@ class Eyes:
         self.lock, self.p = threading.Lock(), None
 
     def ask(self, cmd):
+        cmd = re.sub(r"[\r\n]+", " ", cmd)       # one command per line: a name can never smuggle in a second one
         with self.lock:
             for _ in range(2):
                 try:
@@ -134,7 +135,7 @@ class Eyes:
                         self.p = subprocess.Popen(
                             ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", os.path.join(HERE, "screen_agent.ps1")],
                             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
-                            encoding="utf-8", creationflags=subprocess.CREATE_NO_WINDOW)
+                            encoding="utf-8", errors="replace", creationflags=subprocess.CREATE_NO_WINDOW)
                     self.p.stdin.write(cmd + "\n"); self.p.stdin.flush()
                     return json.loads(self.p.stdout.readline(), strict=False)   # titles can hold control characters
                 except (OSError, ValueError) as e:
@@ -349,13 +350,12 @@ class Agent:
         logging.info("screen badges: %d (%s)", len(keep), why or "all")
         return len(keep)
 
-    def click(self, item, kind):
-        """The lens shows the target, then the click lands, unless the mouse moved, Esc was pressed or "stop" was said."""
+    def aim(self, item, doing):
+        """The lens shows the target for a moment. Returns why it was cancelled (mouse moved, Esc, "stop"), or None."""
         x, y, w, h = item["r"]
-        cx, cy = x + w // 2, y + h // 2
         lx, ly = self._logical(x, y)
         lw, lh = max(6, w / self.scale), max(6, h / self.scale)
-        label = {"click": "click", "dclick": "double click", "rclick": "right click"}[kind] + "  " + (item["n"] or "this")
+        label = doing + "  " + (item["n"] or "this")
         self.cancelled.clear()
         start = wt.POINT(); user32.GetCursorPos(ctypes.byref(start))
         self._on_main(lambda: setattr(self, "lens", (Overlay(self.root), lx, ly, lw, lh, label, time.time())))
@@ -376,6 +376,25 @@ class Agent:
                 self.lens[0].close()
             self.lens = None
         self._on_main(drop)
+        return why
+
+    def drag(self, item, x2, y2):
+        """Drags the thing to another spot, after the lens. Returns "" when done, else what went wrong."""
+        why = self.aim(item, "drag")
+        self.last = why or "clicked"
+        if why:
+            return why
+        x, y, w, h = item["r"]
+        r = self.eyes.ask("drag %d %d %d %d %d" % (x + w // 2, y + h // 2, x2, y2, os.getpid()))
+        if not r.get("ok"):
+            self.last = "refused"
+        return "" if r.get("ok") else str(r.get("error"))
+
+    def click(self, item, kind):
+        """The lens shows the target, then the click lands, unless the mouse moved, Esc was pressed or "stop" was said."""
+        x, y, w, h = item["r"]
+        cx, cy = x + w // 2, y + h // 2
+        why = self.aim(item, {"click": "click", "dclick": "double click", "rclick": "right click"}[kind])
         self.last = why or "clicked"            # the screen agent (agent.py) reads this to know what happened
         if why:
             logging.info("screen click cancelled (%s)", why)

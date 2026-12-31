@@ -76,3 +76,14 @@ Then run `TEACH MY VOICE.bat` once to teach it your voice, and `START JARVIS.bat
 Startup folder). Right-click the orb to quit Jarvis. Click it to start or end a call.
 
 Your voiceprint, logs, notes, reminders and journal are kept on your PC and are not part of this repository.
+
+## Display, calls and email
+
+- **Full-screen display** (`display.py`, `ui/`): a see-through layer with the time, what Jarvis heard, what it is doing, reminders and email. Clicks pass through it. It moves aside as soon as the mouse or keyboard is used. `FULL_SCREEN = False` in `jarvis.py` turns it off. After changing a `.frag` file, compile it again with Qt's `qsb` tool.
+- **Calls** (`calls.py`): Jarvis sees which programs are using the microphone. It stays silent during a Claude call, and on any other call only "Hey Jarvis" wakes it. In a chat it ignores words that aren't meant for it.
+- **Windows**: "put Brave on the left", "snap Notepad to the top right", "move this to the other monitor", "make this bigger". Works at once, without Claude.
+- **Dictation into Claude**: click Claude's message box and say "type in Claude, ..." - Jarvis types your exact words and never presses Enter. It refuses while Claude is asking for an approval. Everything else in the Claude app stays off limits.
+- **Hands**: Claude can also click a spot that has no number, and drag. It may only press the keys listed in `keys.txt`; quitting, running commands and permanent deletes are left out on purpose. Sending, posting, deleting and buying still need your spoken yes.
+- **Email** (`mail.py`): every 10 minutes while you're at the laptop, Claude looks at new mail through your Claude account's Gmail connections. Jarvis mentions what matters and offers to help, and does nothing until you say yes. It can read and write drafts, but it has no tools to send or delete. Say "stop watching my email" to turn it off. Your connections' names are in `BOXES`.
+- **Permission lock** (`jarvis_mcp.py`): sending, posting, deleting or buying on screen needs a yes that Jarvis really heard, after the question, for that exact action.
+- **Hearing** runs on an NVIDIA graphics card if there is one (`USE_GPU` in `speaker.py`), otherwise on the processor.
