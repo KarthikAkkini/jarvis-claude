@@ -6,3 +6,4 @@ faster-whisper
 sherpa-onnx
 scikit-learn
 piper-tts
+onnx-asr

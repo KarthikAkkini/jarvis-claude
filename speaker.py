@@ -1,12 +1,12 @@
 """Hears "Jarvis" in any phrase, and only in the owner's voice. Everything runs on this PC.
 voice_id.npz holds learned numbers only, never audio. What you say is never written anywhere."""
-import glob, os, re
+import glob, logging, os, re
 import numpy as np
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 FILE = os.path.join(HERE, "voice_id.npz")
 RATE, CHUNK = 16000, 1280
-NAME = re.compile(r"\b(jarvis|jarvi|jervis|jarvas|jarves|jarvus|javis|jarviz|garvis)\b", re.I)
+NAME = re.compile(r"\b(jarvis|jaris|jarvi|jervis|jarvas|jarves|jarvus|javis|jarviz|garvis)\b", re.I)
 ASK = r"\b(switch|move|go|open|change|take me|shift|jump|back)\b[^.?!]{0,25}"
 SWITCH = {"code": re.compile(ASK + r"\bcode\b", re.I),
           "chat": re.compile(ASK + r"\b(chat|claude chat|normal claude)\b", re.I)}
@@ -16,6 +16,33 @@ PC_TASK = re.compile(
     r"click|screenshot|desktop|laptop|my (pc|computer|system|screen|files?|folders?|drive)|on (my|the) screen|"
     r"(open|launch|minimi[sz]e) (the |my )?\w+( app| folder| file| window)?|"
     r"(edit|cut|trim|render|export) (the |my |this )?(video|clip|reel|poster|photo)|(this|that|the) (file|folder))\b", re.I)
+
+
+# The ears sometimes write a command in the past ("Jarvis switched to Code") or split an app's name. Put those right.
+PAST = re.compile(r"^(\W*(?:(?:hey|ok|okay)\W+)?(?:jarvis|jaris)\W+)?(switch|open|turn|lock|mute|minimize|maximize|play|pause|launch|close)(?:e?d)\b", re.I)
+SPELL = [(re.compile(r"\bjaris\b", re.I), "Jarvis"), (re.compile(r"\bcap ?c[ou]t\b", re.I), "CapCut"),
+         (re.compile(r"\bphoto shop\b", re.I), "Photoshop"), (re.compile(r"\bgit hub\b", re.I), "GitHub")]
+# "Jarvis, speak Telugu" / "go back to English". Short phrases only, so talking about a language never flips it.
+TELUGU = re.compile(r"\b(t[aeiou]l+[aeiou]?g[uo]+|(to |te )?l[ue]goo)\b|తెలుగు", re.I)
+ENGLISH = re.compile(r"\benglish\b|ఇంగ్లీ|ఇంగ్లి|ఆంగ్ల", re.I)
+FLIP = re.compile(r"\b(switch|speak|speaking|talk|change|go|back|use|mode|jarvis|in|to)\b|మాట్లాడ|మార్చు|మారు|జార్విస్", re.I)
+
+
+def tidy(text):
+    text = PAST.sub(lambda m: (m.group(1) or "") + m.group(2), text.strip())
+    for bad, good in SPELL:
+        text = bad.sub(good, text)
+    return text
+
+
+def asks_language(text):
+    """'te' or 'en' when a short phrase asks to change the offline language, else None."""
+    if len(text.split()) > 6:
+        return None
+    te, en = TELUGU.search(text), ENGLISH.search(text)
+    if bool(te) == bool(en) or not (FLIP.search(text) or len(text.split()) == 1):
+        return None
+    return "te" if te else "en"
 
 
 class Segmenter:
@@ -44,9 +71,24 @@ class Segmenter:
 class Ears:
     def __init__(self):
         import sherpa_onnx as so
-        from faster_whisper import WhisperModel
         self.ex = so.SpeakerEmbeddingExtractor(so.SpeakerEmbeddingExtractorConfig(
             model=os.path.join(HERE, "models", "voice_model.onnx"), num_threads=2))
+        self.parakeet = self.whisper = self.telugu = None
+        d = os.path.join(HERE, "models", "parakeet")
+        if os.path.exists(os.path.join(d, "encoder.int8.onnx")):
+            try:
+                self.parakeet = so.OfflineRecognizer.from_transducer(
+                    encoder=os.path.join(d, "encoder.int8.onnx"), decoder=os.path.join(d, "decoder.int8.onnx"),
+                    joiner=os.path.join(d, "joiner.int8.onnx"), tokens=os.path.join(d, "tokens.txt"),
+                    model_type="nemo_transducer", num_threads=4)
+            except Exception:
+                logging.exception("Parakeet could not start, using Whisper")
+        if self.parakeet is None:
+            self.load_whisper()
+        logging.info("English ear: %s", "Parakeet" if self.parakeet else "Whisper base")
+
+    def load_whisper(self):
+        from faster_whisper import WhisperModel
         path = glob.glob(os.path.expanduser("~/.cache/huggingface/hub/models--Systran--faster-whisper-base/snapshots/*/model.bin"))[0]
         self.whisper = WhisperModel(os.path.dirname(path), device="cpu", compute_type="int8", cpu_threads=4)
 
@@ -59,9 +101,27 @@ class Ears:
 
     def words(self, audio, hotwords="Jarvis"):
         a = np.asarray(audio, np.float32); a = a / max(np.abs(a).max(), 1) * 0.5
+        if self.parakeet:
+            s = self.parakeet.create_stream(); s.accept_waveform(RATE, a); self.parakeet.decode_stream(s)
+            return tidy(s.result.text)
         seg, _ = self.whisper.transcribe(a, language="en", beam_size=1, without_timestamps=True,
                                          condition_on_previous_text=False, hotwords=hotwords)
-        return " ".join(s.text for s in seg if s.no_speech_prob < 0.8)
+        return tidy(" ".join(s.text for s in seg if s.no_speech_prob < 0.8))
+
+    def load_telugu(self):
+        """AI4Bharat's Telugu ear. Loaded the first time Telugu is asked for. True if it's ready."""
+        d = os.path.join(HERE, "models", "telugu")
+        if self.telugu is None and os.path.exists(os.path.join(d, "model.int8.onnx")):
+            try:
+                import onnx_asr
+                self.telugu = onnx_asr.load_model("nemo-conformer-ctc", d, quantization="int8")
+            except Exception:
+                logging.exception("Telugu ear could not start")
+        return self.telugu is not None
+
+    def telugu_words(self, audio):
+        a = np.asarray(audio, np.float32); a = a / max(np.abs(a).max(), 1) * 0.5
+        return self.telugu.recognize(a, sample_rate=RATE).strip()
 
     def asks_to_switch(self, audio, mode=None):
         """'code' for "switch to Code", "open Claude Code"; 'chat' for "go back to chat"; else None.

@@ -360,7 +360,7 @@ class Jarvis:
         self.voice.say("Hey Karthik. No internet right now, so it's just me, running offline. What's up?")
         while not self.offq.empty():
             self.offq.get_nowait()
-        self.last_sound = time.time(); back = False
+        self.last_sound = time.time(); back = False; self.brain.lang = "en"
         while not self.stop_call.is_set():
             if time.time() - self.last_sound > OFFLINE_QUIET and not self.voice.busy():
                 logging.info("offline chat ended: quiet"); break
@@ -372,10 +372,29 @@ class Jarvis:
                 if self.owner and self.owner.score(self.ears.embed(a)) < self.owner.limit:
                     continue                      # not Karthik's voice
                 text = self.ears.words(a, "Jarvis Karthik Claude Photoshop Gmail").strip()
+                telugu = self.brain.lang == "te"
+                if telugu:                        # the English ear still catches "speak English" and "go back online"
+                    said_te = self.ears.telugu_words(a)
+                    if not (sp.asks_language(text) == "en" or (offline.ONLINE.search(text) and len(text.split()) <= 6)):
+                        text = said_te
                 if len(re.sub(r"\W", "", text)) < 2:
                     continue
                 self.last_sound = time.time(); logging.info("offline: heard %d words", len(text.split()))
                 jot.log("offline", "Karthik", text)
+                lang = sp.asks_language(text)
+                if lang and lang != self.brain.lang:
+                    if lang == "te" and not (self.ears.load_telugu() and self.voice.load_telugu()):
+                        self.voice.say("My Telugu isn't installed yet. Run Upgrade Jarvis once, then ask me again."); continue
+                    self.brain.lang = lang; logging.info("offline language: %s", lang)
+                    threading.Thread(target=self.brain.warm, daemon=True).start()
+                    self.voice.say("సరే, ఇప్పుడు తెలుగులో మాట్లాడదాం. చెప్పు కార్తీక్." if lang == "te" else "Okay, back to English.")
+                    self.last_sound = time.time(); continue
+                if telugu and not offline.ONLINE.search(text):    # Telugu is for talking; commands stay in English
+                    if offline.BYE_TE.search(text):
+                        self.voice.say("సరే, మళ్ళీ మాట్లాడదాం."); break
+                    t = time.time(); full = self.brain.reply(text, self.voice.say); jot.log("offline", "Jarvis", full)
+                    logging.info("offline: answered in %.1f s (Telugu)", time.time() - t)
+                    self.last_sound = time.time(); continue
                 if offline.ONLINE.search(text):
                     if offline.go_online():
                         logging.info("offline: back online, starting Claude")

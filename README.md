@@ -12,8 +12,8 @@ and a **local model** when there's no internet.
 4. **Instant commands** (no AI, no waiting): open / maximize / minimize apps, volume, mute, play / pause / next,
    screen brightness, lock screen.
 5. **Reminders, timers and notes**, spoken out loud when due, plus folder shortcuts ("open my downloads folder").
-6. **Offline mode**: no internet? Jarvis talks on its own with a local model through Ollama (qwen2.5:3b) and an offline
-   Piper voice. Say "go back online" to hand back to Claude.
+6. **Offline mode**: no internet? Jarvis talks on its own with a local model through Ollama (Qwen 3 4B) and an offline
+   Piper voice. Say "Jarvis, speak Telugu" or "speak English" to change language. Say "go back online" to hand back to Claude.
 7. **One assistant, two brains**: a shared journal on your PC lets the offline side know what happened on Claude calls.
    Jarvis mutes Claude's mic while it speaks, so Claude never answers Jarvis's voice.
 
@@ -29,12 +29,21 @@ and a **local model** when there's no internet.
 | `jot.py` | Reminders, notes, folders and the shared journal |
 | `speaker.py`, `voice_filter.py`, `voice_setup.py` | Owner voice ID and the voice teaching window |
 
+## Hearing and the offline brain
+
+- **English:** NVIDIA Parakeet TDT 0.6B v2. Without it, Jarvis uses Whisper base.
+- **Telugu (offline chat only):** AI4Bharat IndicConformer, with Piper's Venkatesh voice. Commands and reminders are in English.
+- **Brain:** Qwen 3 4B (or Qwen 2.5 3B if that's what is installed), and Gemma 3 4B for Telugu.
+
+Updating an older copy? Run `UPGRADE JARVIS.bat` once.
+
 ## Setup (Windows, Python 3.13)
 
 ```powershell
 py -3.13 -m pip install --user -r requirements.txt
 py -3.13 get_models.py
-ollama pull qwen2.5:3b
+ollama pull qwen3:4b-instruct
+ollama pull gemma3:4b
 ```
 
 Then run `TEACH MY VOICE.bat` once to teach it your voice, and `START JARVIS.bat` (or put a shortcut to it in your
